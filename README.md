@@ -38,6 +38,15 @@ npm run dev
 
 Para executar o frontend em outro endereço, ajuste `CORS_ORIGIN` no `.env` do backend. Separe várias origens por vírgulas.
 
+### Usar no localhost o mesmo banco remoto
+
+O frontend local chama a API local (`http://localhost:3001/api`), e o backend pode conectar essa API ao PostgreSQL do servidor. No `backend/.env` desta máquina, mantenha `NODE_ENV=development` e configure **uma** das opções:
+
+- Defina `DATABASE_URL` com a URL externa de conexão do PostgreSQL remoto; ou
+- Configure `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER` e `DB_PASSWORD` com os dados do banco remoto.
+
+Se o provedor exigir TLS/SSL, defina `DB_SSL=true`. Depois, reinicie o backend (`npm run dev`). Não compartilhe nem publique a URL ou a senha do banco. Com essa configuração, alterações feitas no localhost serão gravadas no banco remoto compartilhado; confirme que deseja isso antes de usar.
+
 ### Banco PostgreSQL no Render
 Configure `DATABASE_URL` nas variáveis de ambiente do serviço do backend usando a URL fornecida pelo Render. Para criar/atualizar as tabelas e inserir o usuário administrador inicial quando ele ainda não existir, execute `npm run migrate` no diretório `backend` com essa variável configurada. O comando não cria bancos no Render: o banco deve existir previamente.
 
