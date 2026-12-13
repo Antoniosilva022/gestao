@@ -5,8 +5,9 @@ import toast from 'react-hot-toast';
 import Modal from '../components/Modal';
 import { formatCurrency } from '../utils/format';
 import { demoCategorias, demoProdutos } from '../utils/demoData';
+import * as XLSX from 'xlsx';
 
-const EMPTY = { nome: '', descricao: '', preco: '', custo: '', unidade: 'UN', categoria_id: '', codigo: '', estoque_atual: '', quantidade_minima: '', material: '', banho: '', tamanho: '', peso_gramas: '' };
+const EMPTY = { nome: '', descricao: '', preco: '', custo: '', unidade: 'UN', categoria_id: '', codigo: '', estoque_atual: '', quantidade_minima: '', material: '', banho: '', tamanho: '', peso_gramas: '', foto_url: '', marca: '', fornecedor: '', codigo_barras: '' };
 
 const UNIDADES = ['UN', 'PAR', 'KIT', 'CX', 'PC', 'M'];
 const MATERIAIS = ['Latão', 'Aço Inoxidável', 'Prata 925', 'Zamá', 'Resina', 'Couro', 'Pedra Natural', 'Pérola', 'Cristal'];
@@ -40,9 +41,22 @@ export default function Produtos() {
   const [quickTipo, setQuickTipo] = useState('estoque');
   const [quickValor, setQuickValor] = useState('');
   const [quickLoading, setQuickLoading] = useState(false);
+  const [categoriaFiltro, setCategoriaFiltro] = useState('');
+  const [fornecedorFiltro, setFornecedorFiltro] = useState('');
+  const [estoqueFiltro, setEstoqueFiltro] = useState('');
+  const [ordem, setOrdem] = useState('');
+  const [visualizacao, setVisualizacao] = useState('lista');
+  const [selecionados, setSelecionados] = useState([]);
 
   function load() {
-    api.get(`/produtos?search=${encodeURIComponent(search)}&ativo=${filtroAtivo}`)
+    const params = new URLSearchParams();
+    params.set('search', search);
+    params.set('ativo', filtroAtivo);
+    if (categoriaFiltro) params.set('categoria_id', categoriaFiltro);
+    if (fornecedorFiltro) params.set('fornecedor', fornecedorFiltro);
+    if (estoqueFiltro) params.set('estoque', estoqueFiltro);
+    if (ordem) params.set('ordem', ordem);
+    api.get(`/produtos?${params}`)
       .then((r) => setProdutos(r.data))
       .catch(() => setProdutos(demoProdutos.filter((p) => {
         const matchesSearch = !search || p.nome.toLowerCase().includes(search.toLowerCase()) || p.codigo.toLowerCase().includes(search.toLowerCase());
@@ -61,7 +75,7 @@ export default function Produtos() {
     load();
     loadCategorias();
   }, []);
-  useEffect(() => { load(); }, [search, filtroAtivo]);
+  useEffect(() => { load(); }, [search, filtroAtivo, categoriaFiltro, fornecedorFiltro, estoqueFiltro, ordem]);
 
   useEffect(() => {
     const params = new URLSearchParams();
@@ -249,6 +263,112 @@ export default function Produtos() {
     await load();
   }
 
+  function duplicarProduto(produto) {
+    setForm({
+      ...produto,
+      nome: `${produto.nome} - Cópia`,
+      codigo: '',
+      codigo_barras: '',
+      estoque_atual: 0,
+      quantidade_minima: produto.quantidade_minima ?? 0,
+    });
+    setEditId(null);
+    setModal(true);
+  }
+
+  function exportarPecas() {
+    const linhas = produtos.map((p) => ({
+      Nome: p.nome,
+      Codigo: p.codigo || '',
+      CodigoBarras: p.codigo_barras || '',
+      Categoria: p.categoria_nome || '',
+      Marca: p.marca || '',
+      Fornecedor: p.fornecedor || '',
+      Material: p.material || '',
+      Banho: p.banho || '',
+      Tamanho: p.tamanho || '',
+      Peso: p.peso_gramas || '',
+      Unidade: p.unidade || 'UN',
+      Preco: Number(p.preco || 0),
+      Custo: Number(p.custo || 0),
+      Margem: Number(p.preco || 0) - Number(p.custo || 0),
+      Estoque: Number(p.estoque_atual || 0),
+      Minimo: Number(p.quantidade_minima || 0),
+    }));
+    const planilha = XLSX.utils.json_to_sheet(linhas);
+    const pasta = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(pasta, planilha, 'Peças');
+    XLSX.writeFile(pasta, `pecas-${new Date().toISOString().slice(0, 10)}.xlsx`);
+  }
+
+  async function importarPecas(event) {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    try {
+      const dados = await file.arrayBuffer();
+      const pasta = XLSX.read(dados);
+      const linhas = XLSX.utils.sheet_to_json(pasta.Sheets[pasta.SheetNames[0]], { defval: '' });
+      let importadas = 0;
+      for (const linha of linhas) {
+        const payload = {
+          nome: linha.Nome || linha.nome,
+          codigo: linha.Codigo || linha.codigo || '',
+          codigo_barras: linha.CodigoBarras || linha.codigo_barras || '',
+          categoria_id: null,
+          marca: linha.Marca || linha.marca || '',
+          fornecedor: linha.Fornecedor || linha.fornecedor || '',
+          material: linha.Material || linha.material || '',
+          banho: linha.Banho || linha.banho || '',
+          tamanho: linha.Tamanho || linha.tamanho || '',
+          peso_gramas: Number(linha.Peso || linha.peso || 0),
+          unidade: linha.Unidade || linha.unidade || 'UN',
+          preco: Number(linha.Preco || linha.preco || 0),
+          custo: Number(linha.Custo || linha.custo || 0),
+          estoque_atual: Number(linha.Estoque || linha.estoque || 0),
+          quantidade_minima: Number(linha.Minimo || linha.minimo || 0),
+          descricao: '',
+        };
+        if (!payload.nome) continue;
+        await api.post('/produtos', payload);
+        importadas += 1;
+      }
+      toast.success(`${importadas} peça(s) importada(s)!`);
+      await load();
+    } catch (err) {
+      toast.error(err.response?.data?.error || 'Erro ao importar planilha');
+    } finally {
+      event.target.value = '';
+    }
+  }
+
+  async function alterarSelecionados(ativo) {
+    if (!selecionados.length) return;
+    if (!confirm(`${ativo ? 'Reativar' : 'Desativar'} ${selecionados.length} peça(s)?`)) return;
+    try {
+      await Promise.all(selecionados.map((id) => ativo
+        ? api.put(`/produtos/${id}`, { ...produtos.find((p) => p.id === id), ativo: true })
+        : api.delete(`/produtos/${id}`)));
+      toast.success('Peças atualizadas!');
+      setSelecionados([]);
+      await load();
+    } catch (err) {
+      toast.error(err.response?.data?.error || 'Erro ao atualizar peças');
+    }
+  }
+
+  function imprimirEtiquetas() {
+    const selecionadas = produtos.filter((p) => selecionados.includes(p.id));
+    if (!selecionadas.length) {
+      toast.error('Selecione pelo menos uma peça');
+      return;
+    }
+    const html = selecionadas.map((p) => `<div style="border:1px dashed #999;padding:12px;width:220px;text-align:center"><strong>${p.nome}</strong><br><small>${p.codigo_barras || p.codigo || ''}</small><br><strong style="font-size:18px">${formatCurrency(p.preco)}</strong></div>`).join('');
+    const janela = window.open('', '_blank');
+    janela.document.write(`<html><body style="display:flex;flex-wrap:wrap;gap:10px;font-family:sans-serif">${html}</body></html>`);
+    janela.document.close();
+    janela.print();
+  }
+
   const f = (field) => ({ value: form[field] || '', onChange: (e) => setForm((p) => ({ ...p, [field]: e.target.value })) });
   const fc = (field) => ({ value: categoriaForm[field] || '', onChange: (e) => setCategoriaForm((p) => ({ ...p, [field]: e.target.value })) });
 
@@ -257,6 +377,15 @@ export default function Produtos() {
       <div className="flex items-center justify-between">
         <h1 className="text-2xl font-bold text-gray-800">Peças</h1>
         <div className="flex flex-wrap justify-end gap-2">
+          <input type="file" accept=".xlsx,.xls" onChange={importarPecas} className="hidden" id="importar-pecas" />
+          <label htmlFor="importar-pecas" className="btn-secondary cursor-pointer">Importar Excel</label>
+          <button type="button" onClick={exportarPecas} className="btn-secondary">Exportar Excel</button>
+          {selecionados.length > 0 && (
+            <>
+              <button type="button" onClick={() => alterarSelecionados(false)} className="btn-danger">Desativar selecionadas</button>
+              <button type="button" onClick={imprimirEtiquetas} className="btn-secondary">Imprimir etiquetas</button>
+            </>
+          )}
           <button type="button" onClick={() => setScannerOpen((open) => !open)} className="btn-secondary">
             {scannerOpen ? 'Cancelar leitura' : 'Cadastrar com leitor'}
           </button>
@@ -290,8 +419,25 @@ export default function Produtos() {
       )}
 
       <div className="card">
-        <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
-          <input className="input max-w-sm" placeholder="Buscar por nome ou código..." value={search} onChange={(e) => setSearch(e.target.value)} />
+        <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-6">
+          <input className="input" placeholder="Buscar nome, código ou marca..." value={search} onChange={(e) => setSearch(e.target.value)} />
+          <select className="input" value={categoriaFiltro} onChange={(e) => setCategoriaFiltro(e.target.value)}>
+            <option value="">Todas categorias</option>
+            {categorias.map((c) => <option key={c.id} value={c.id}>{c.nome}</option>)}
+          </select>
+          <input className="input" placeholder="Fornecedor" value={fornecedorFiltro} onChange={(e) => setFornecedorFiltro(e.target.value)} />
+          <select className="input" value={estoqueFiltro} onChange={(e) => setEstoqueFiltro(e.target.value)}>
+            <option value="">Todo estoque</option>
+            <option value="baixo">Estoque baixo</option>
+            <option value="normal">Estoque normal</option>
+          </select>
+          <select className="input" value={ordem} onChange={(e) => setOrdem(e.target.value)}>
+            <option value="">Ordenar</option>
+            <option value="nome">Nome</option>
+            <option value="estoque">Menor estoque</option>
+            <option value="preco">Maior preço</option>
+            <option value="margem">Maior margem</option>
+          </select>
           <div className="flex gap-2">
             <button type="button" onClick={() => setFiltroAtivo('true')} className={filtroAtivo === 'true' ? 'btn-primary btn-sm' : 'btn-secondary btn-sm'}>
               Ativos
@@ -299,18 +445,55 @@ export default function Produtos() {
             <button type="button" onClick={() => setFiltroAtivo('false')} className={filtroAtivo === 'false' ? 'btn-primary btn-sm' : 'btn-secondary btn-sm'}>
               Inativos
             </button>
+            <button type="button" onClick={() => setVisualizacao(visualizacao === 'lista' ? 'cartoes' : 'lista')} className="btn-secondary btn-sm">
+              {visualizacao === 'lista' ? 'Cartões' : 'Lista'}
+            </button>
           </div>
         </div>
+        {visualizacao === 'cartoes' ? (
+          <div className="mt-4 grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+            {produtos.map((p) => (
+              <div key={p.id} className="rounded-xl border border-gray-200 p-4">
+                {p.foto_url && <img src={p.foto_url} alt={p.nome} className="mb-3 h-32 w-full rounded-lg object-cover" />}
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <h3 className="font-semibold text-gray-800">{p.nome}</h3>
+                    <p className="text-xs text-gray-500">{p.codigo || p.codigo_barras || 'Sem código'} · {p.categoria_nome || '-'}</p>
+                  </div>
+                  <input type="checkbox" checked={selecionados.includes(p.id)} onChange={(e) => setSelecionados((prev) => e.target.checked ? [...prev, p.id] : prev.filter((id) => id !== p.id))} />
+                </div>
+                <div className="mt-3 flex justify-between text-sm">
+                  <span className="font-semibold text-green-600">{formatCurrency(p.preco)}</span>
+                  <span className="text-gray-500">Margem: {formatCurrency(Number(p.preco || 0) - Number(p.custo || 0))}</span>
+                </div>
+                <div className="mt-3 flex justify-between text-xs text-gray-500">
+                  <span>Estoque: {p.estoque_atual}</span>
+                  <span>Mínimo: {p.quantidade_minima}</span>
+                </div>
+                <div className="mt-4 flex flex-wrap gap-2">
+                  <button onClick={() => openEditar(p)} className="btn-secondary btn-sm">Editar</button>
+                  <button onClick={() => duplicarProduto(p)} className="btn-secondary btn-sm">Duplicar</button>
+                  <button onClick={() => duplicarProduto(p)} className="btn-secondary btn-sm">Duplicar</button>
+                  <button onClick={() => handleAlterarStatus(p)} className={p.ativo === false ? 'btn-primary btn-sm' : 'btn-danger btn-sm'}>
+                    {p.ativo === false ? 'Reativar' : 'Desativar'}
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : (
         <div className="mt-4 overflow-x-auto">
           <table className="w-full">
             <thead className="bg-gray-50">
               <tr>
+                <th className="table-header"><input type="checkbox" checked={produtos.length > 0 && produtos.every((p) => selecionados.includes(p.id))} onChange={(e) => setSelecionados(e.target.checked ? produtos.map((p) => p.id) : [])} /></th>
                 <th className="table-header">Código</th>
                 <th className="table-header">Nome</th>
                 <th className="table-header">Categoria</th>
                 <th className="table-header">Material / Banho</th>
                 <th className="table-header">Preço</th>
                 <th className="table-header">Custo</th>
+                <th className="table-header">Margem</th>
                 <th className="table-header">Estoque</th>
                 <th className="table-header">Ações</th>
               </tr>
@@ -318,6 +501,7 @@ export default function Produtos() {
             <tbody className="divide-y divide-gray-100">
               {produtos.map((p) => (
                 <tr key={p.id} className="hover:bg-gray-50">
+                  <td className="table-cell"><input type="checkbox" checked={selecionados.includes(p.id)} onChange={(e) => setSelecionados((prev) => e.target.checked ? [...prev, p.id] : prev.filter((id) => id !== p.id))} /></td>
                   <td className="table-cell text-gray-400">{p.codigo || '-'}</td>
                   <td className="table-cell font-medium">{p.nome}</td>
                   <td className="table-cell">{p.categoria_nome || '-'}</td>
@@ -331,6 +515,7 @@ export default function Produtos() {
                   </td>
                   <td className="table-cell text-green-600 font-medium">{formatCurrency(p.preco)}</td>
                   <td className="table-cell text-gray-500">{formatCurrency(p.custo)}</td>
+                  <td className="table-cell font-medium text-blue-600">{formatCurrency(Number(p.preco || 0) - Number(p.custo || 0))}</td>
                   <td className="table-cell">
                     <span className={`badge ${classifyStock(Number(p.estoque_atual || 0), Number(p.quantidade_minima || 0)) === 'baixo' ? 'badge-red' : classifyStock(Number(p.estoque_atual || 0), Number(p.quantidade_minima || 0)) === 'atencao' ? 'badge-yellow' : 'badge-green'}`}>
                       {p.estoque_atual} {p.unidade}
@@ -349,10 +534,11 @@ export default function Produtos() {
                   </td>
                 </tr>
               ))}
-              {!produtos.length && <tr><td colSpan={8} className="table-cell text-center text-gray-400 py-8">Nenhuma peça encontrada</td></tr>}
+              {!produtos.length && <tr><td colSpan={10} className="table-cell text-center text-gray-400 py-8">Nenhuma peça encontrada</td></tr>}
             </tbody>
           </table>
         </div>
+        )}
       </div>
 
       {modal && (
@@ -374,12 +560,31 @@ export default function Produtos() {
                 </select>
               </div>
               <div>
+                <label className="label">Código de barras</label>
+                <input className="input" maxLength={80} {...f('codigo_barras')} />
+              </div>
+              <div>
+                <label className="label">Marca</label>
+                <input className="input" {...f('marca')} />
+              </div>
+              <div>
+                <label className="label">Fornecedor</label>
+                <input className="input" {...f('fornecedor')} />
+              </div>
+              <div className="col-span-2">
+                <label className="label">Foto da peça (URL)</label>
+                <input className="input" type="url" placeholder="https://..." {...f('foto_url')} />
+              </div>
+              <div>
                 <label className="label">Preço de Venda *</label>
                 <input className="input" type="number" step="0.01" min="0" {...f('preco')} required />
               </div>
               <div>
                 <label className="label">Custo</label>
                 <input className="input" type="number" step="0.01" min="0" {...f('custo')} />
+              </div>
+              <div className="col-span-2 rounded-lg bg-blue-50 px-4 py-3 text-sm text-blue-700">
+                Margem estimada: <strong>{formatCurrency(Number(form.preco || 0) - Number(form.custo || 0))}</strong>
               </div>
               <div>
                 <label className="label">Material</label>

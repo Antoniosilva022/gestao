@@ -3,6 +3,7 @@ import { useSearchParams } from 'react-router-dom';
 import api from '../services/api';
 import toast from 'react-hot-toast';
 import Modal from '../components/Modal';
+import { formatCurrency } from '../utils/format';
 
 function escapeCsv(value) {
   if (value === null || value === undefined) return '';
@@ -48,9 +49,13 @@ export default function Estoque() {
   const [quickMinimoProduto, setQuickMinimoProduto] = useState(null);
   const [quickMinimoValor, setQuickMinimoValor] = useState('');
   const [quickMinimoLoading, setQuickMinimoLoading] = useState(false);
-  const [form, setForm] = useState({ produto_id: '', tipo: 'entrada', quantidade: '', motivo: '' });
+  const [form, setForm] = useState({ produto_id: '', tipo: 'entrada', quantidade: '', motivo: 'Compra de fornecedor', observacao: '' });
   const [loading, setLoading] = useState(false);
   const [loadingHistorico, setLoadingHistorico] = useState(false);
+  const [categoriaFiltro, setCategoriaFiltro] = useState('');
+  const [fornecedorFiltro, setFornecedorFiltro] = useState('');
+  const [pagina, setPagina] = useState(1);
+  const porPagina = 12;
 
   function load() {
     api.get('/estoque').then((r) => setEstoque(r.data));
@@ -136,12 +141,14 @@ export default function Estoque() {
         || item.unidade?.toLowerCase().includes(termo);
 
       if (!correspondeBusca) return false;
+      if (categoriaFiltro && item.categoria_nome !== categoriaFiltro) return false;
+      if (fornecedorFiltro && !String(item.fornecedor || '').toLowerCase().includes(fornecedorFiltro.toLowerCase())) return false;
       if (filtroSituacao === 'baixo') return situacao === 'baixo';
       if (filtroSituacao === 'atencao') return situacao === 'atencao';
       if (filtroSituacao === 'normal') return situacao === 'normal';
       return true;
     });
-  }, [busca, estoqueComOrdenacao, filtroSituacao]);
+  }, [busca, categoriaFiltro, fornecedorFiltro, estoqueComOrdenacao, filtroSituacao]);
 
   const resumoEstoque = useMemo(() => {
     return estoque.reduce((acc, item) => {
@@ -152,8 +159,11 @@ export default function Estoque() {
       if (situacao === 'baixo') acc.baixo += 1;
       else if (situacao === 'atencao') acc.atencao += 1;
       else acc.normal += 1;
+      acc.valorCusto += quantidade * Number(item.custo || 0);
+      acc.valorVenda += quantidade * Number(item.preco || 0);
+      acc.margem += quantidade * (Number(item.preco || 0) - Number(item.custo || 0));
       return acc;
-    }, { total: 0, baixo: 0, atencao: 0, normal: 0 });
+    }, { total: 0, baixo: 0, atencao: 0, normal: 0, valorCusto: 0, valorVenda: 0, margem: 0 });
   }, [estoque]);
 
   const alertaCritico = useMemo(() => {
@@ -177,6 +187,9 @@ export default function Estoque() {
     if (!valores.length) return null;
     return valores.reduce((sum, value) => sum + value, 0) / valores.length;
   }, [estoqueFiltrado, coverageMap]);
+
+  const totalPaginas = Math.max(1, Math.ceil(estoqueFiltrado.length / porPagina));
+  const estoquePaginado = estoqueFiltrado.slice((pagina - 1) * porPagina, pagina * porPagina);
 
   function exportarCsv() {
     const linhas = [];
@@ -262,6 +275,32 @@ export default function Estoque() {
     XLSX.writeFile(workbook, 'estoque-e-historico.xlsx');
   }
 
+  function exportarListaCompras() {
+    const lista = estoqueFiltrado
+      .filter((item) => Number(item.quantidade || 0) <= Number(item.quantidade_minima || 0))
+      .map((item) => {
+        const minimo = Number(item.quantidade_minima || 0);
+        const atual = Number(item.quantidade || 0);
+        return {
+          Produto: item.produto_nome,
+          Codigo: item.codigo || '',
+          Fornecedor: item.fornecedor || '',
+          EstoqueAtual: atual,
+          EstoqueMinimo: minimo,
+          SugeridoComprar: Math.max(1, minimo * 2 - atual),
+        };
+      });
+    if (!lista.length) {
+      toast.success('Nenhum produto precisa de reposição');
+      return;
+    }
+    import('xlsx').then((XLSX) => {
+      const pasta = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(pasta, XLSX.utils.json_to_sheet(lista), 'Lista de Compras');
+      XLSX.writeFile(pasta, 'lista-de-compras.xlsx');
+    });
+  }
+
   function abrirHistoricoProduto(produtoId) {
     setHistoricoProdutoId(String(produtoId || ''));
     loadHistorico(produtoId, true);
@@ -273,6 +312,7 @@ export default function Estoque() {
       tipo: 'entrada',
       quantidade: '',
       motivo: `Reposição rápida - ${item.produto_nome}`,
+      observacao: '',
     });
     setModal(true);
   }
@@ -357,6 +397,20 @@ export default function Estoque() {
     } finally {
       setLoadingHistorico(false);
     }
+
+    async function estornarMovimentacao(id) {
+      if (!confirm('Estornar esta movimentação e inverter o estoque?')) return;
+      try {
+        await api.post(`/estoque/historico/${id}/estornar`);
+        toast.success('Movimentação estornada!');
+        load();
+        loadProdutos();
+        loadCoverage();
+        await loadHistorico(historicoProdutoId, false);
+      } catch (err) {
+        toast.error(err.response?.data?.error || 'Erro ao estornar movimentação');
+      }
+    }
   }
 
   const f = (field) => ({ value: form[field] || '', onChange: (e) => setForm((p) => ({ ...p, [field]: e.target.value })) });
@@ -370,6 +424,7 @@ export default function Estoque() {
         </div>
         <div className="flex flex-wrap gap-3 justify-end">
           <button onClick={() => loadHistorico(historicoProdutoId, true)} className="btn-secondary">Histórico</button>
+          <button onClick={exportarListaCompras} className="btn-secondary">Lista de Compras</button>
           <button onClick={exportarCsv} className="btn-secondary">Exportar CSV</button>
           <button onClick={exportarExcel} className="btn-primary">Exportar Excel</button>
           <button onClick={() => setModal(true)} className="btn-primary">+ Movimentar</button>
@@ -420,6 +475,18 @@ export default function Estoque() {
             {coverageLoading ? '...' : coberturaMedia === null ? 'Sem dados' : `${coberturaMedia.toFixed(1)} dias`}
           </p>
         </div>
+        <div className="card">
+          <p className="text-sm text-gray-500">Valor pelo custo</p>
+          <p className="mt-2 text-2xl font-semibold text-gray-800">{formatCurrency(resumoEstoque.valorCusto)}</p>
+        </div>
+        <div className="card">
+          <p className="text-sm text-gray-500">Valor de venda</p>
+          <p className="mt-2 text-2xl font-semibold text-green-600">{formatCurrency(resumoEstoque.valorVenda)}</p>
+        </div>
+        <div className="card">
+          <p className="text-sm text-gray-500">Margem em estoque</p>
+          <p className="mt-2 text-2xl font-semibold text-blue-600">{formatCurrency(resumoEstoque.margem)}</p>
+        </div>
       </div>
 
       <div className="card grid gap-4 md:grid-cols-3">
@@ -440,6 +507,19 @@ export default function Estoque() {
             <option value="atencao">Em atenção</option>
             <option value="normal">Normal</option>
           </select>
+        </div>
+        <div>
+          <label className="label">Categoria</label>
+          <select className="input" value={categoriaFiltro} onChange={(e) => setCategoriaFiltro(e.target.value)}>
+            <option value="">Todas</option>
+            {[...new Set(estoque.map((item) => item.categoria_nome).filter(Boolean))].sort().map((categoria) => (
+              <option key={categoria} value={categoria}>{categoria}</option>
+            ))}
+          </select>
+        </div>
+        <div>
+          <label className="label">Fornecedor</label>
+          <input className="input" value={fornecedorFiltro} onChange={(e) => setFornecedorFiltro(e.target.value)} placeholder="Nome do fornecedor" />
         </div>
         <div>
           <label className="label">Histórico por produto</label>
@@ -471,7 +551,7 @@ export default function Estoque() {
               </tr>
             </thead>
             <tbody className="divide-y divide-gray-100">
-              {estoqueFiltrado.map((e) => {
+              {estoquePaginado.map((e) => {
                 const quantidade = Number(e.quantidade || 0);
                 const minimo = Number(e.quantidade_minima || 0);
                 const situacao = classifyStock(quantidade, minimo);
@@ -513,6 +593,16 @@ export default function Estoque() {
         </div>
       </div>
 
+      {estoqueFiltrado.length > porPagina && (
+        <div className="flex items-center justify-between">
+          <p className="text-sm text-gray-500">Página {pagina} de {totalPaginas}</p>
+          <div className="flex gap-2">
+            <button type="button" disabled={pagina <= 1} onClick={() => setPagina((value) => value - 1)} className="btn-secondary btn-sm">Anterior</button>
+            <button type="button" disabled={pagina >= totalPaginas} onClick={() => setPagina((value) => value + 1)} className="btn-secondary btn-sm">Próxima</button>
+          </div>
+        </div>
+      )}
+
       {modal && (
         <Modal title="Movimentar Estoque" onClose={() => setModal(false)}>
           <form onSubmit={handleMovimentar} className="space-y-4">
@@ -536,7 +626,15 @@ export default function Estoque() {
             </div>
             <div>
               <label className="label">Motivo</label>
-              <input className="input" {...f('motivo')} placeholder="Ex: Compra de fornecedor, Ajuste..." />
+              <select className="input" value={form.motivo} onChange={(e) => setForm((prev) => ({ ...prev, motivo: e.target.value }))}>
+                {['Compra de fornecedor', 'Venda', 'Devolução', 'Perda', 'Quebra', 'Ajuste de inventário', 'Transferência'].map((motivo) => (
+                  <option key={motivo}>{motivo}</option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="label">Observação</label>
+              <textarea className="input" rows={2} value={form.observacao} onChange={(e) => setForm((prev) => ({ ...prev, observacao: e.target.value }))} placeholder="Detalhes da movimentação..." />
             </div>
             <div className="flex justify-end gap-3">
               <button type="button" onClick={() => setModal(false)} className="btn-secondary">Cancelar</button>
@@ -632,6 +730,7 @@ export default function Estoque() {
                   <th className="table-header">Qtde</th>
                   <th className="table-header">Motivo</th>
                   <th className="table-header">Usuário</th>
+                  <th className="table-header">Ações</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-gray-100">
@@ -643,9 +742,16 @@ export default function Estoque() {
                     <td className="table-cell font-semibold">{h.quantidade}</td>
                     <td className="table-cell">{h.motivo || '-'}</td>
                     <td className="table-cell">{h.usuario_nome || '-'}</td>
+                    <td className="table-cell">
+                      {h.estornado ? (
+                        <span className="badge badge-gray">Estornada</span>
+                      ) : (
+                        <button type="button" onClick={() => estornarMovimentacao(h.id)} className="btn-danger btn-sm">Estornar</button>
+                      )}
+                    </td>
                   </tr>
                 ))}
-                {!historico.length && <tr><td colSpan={6} className="table-cell text-center text-gray-400 py-8">Nenhuma movimentação encontrada</td></tr>}
+                {!historico.length && <tr><td colSpan={7} className="table-cell text-center text-gray-400 py-8">Nenhuma movimentação encontrada</td></tr>}
               </tbody>
             </table>
           </div>

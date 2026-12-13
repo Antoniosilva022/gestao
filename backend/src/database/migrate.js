@@ -118,6 +118,8 @@ CREATE TABLE IF NOT EXISTS movimentacoes_estoque (
   criado_em TIMESTAMP DEFAULT NOW()
 );
 
+ALTER TABLE movimentacoes_estoque ADD COLUMN IF NOT EXISTS estornado BOOLEAN DEFAULT false;
+
 CREATE TABLE IF NOT EXISTS vendas (
   id SERIAL PRIMARY KEY,
   cliente_id INTEGER REFERENCES clientes(id),
@@ -130,6 +132,28 @@ CREATE TABLE IF NOT EXISTS vendas (
   observacoes TEXT,
   criado_em TIMESTAMP DEFAULT NOW()
 );
+
+ALTER TABLE vendas ADD COLUMN IF NOT EXISTS numero VARCHAR(30);
+ALTER TABLE vendas ADD COLUMN IF NOT EXISTS atualizado_em TIMESTAMP DEFAULT NOW();
+
+DO $$
+DECLARE venda_row RECORD;
+BEGIN
+  FOR venda_row IN
+    SELECT id, empresa_id, criado_em
+    FROM vendas
+    WHERE numero IS NULL
+    ORDER BY id
+  LOOP
+    UPDATE vendas
+    SET numero = 'VND-' || EXTRACT(YEAR FROM venda_row.criado_em)::int || '-' ||
+                 LPAD(venda_row.id::text, 6, '0')
+    WHERE id = venda_row.id AND empresa_id = venda_row.empresa_id;
+  END LOOP;
+END $$;
+
+CREATE UNIQUE INDEX IF NOT EXISTS ux_vendas_empresa_numero
+ON vendas (empresa_id, numero);
 
 CREATE TABLE IF NOT EXISTS itens_venda (
   id SERIAL PRIMARY KEY,
@@ -172,6 +196,12 @@ CREATE TABLE IF NOT EXISTS contas (
   criado_em TIMESTAMP DEFAULT NOW()
 );
 
+ALTER TABLE contas ADD COLUMN IF NOT EXISTS valor_pago NUMERIC(10,2) DEFAULT 0;
+ALTER TABLE contas ADD COLUMN IF NOT EXISTS forma_pagamento VARCHAR(30);
+ALTER TABLE contas ADD COLUMN IF NOT EXISTS recorrente BOOLEAN DEFAULT false;
+ALTER TABLE contas ADD COLUMN IF NOT EXISTS intervalo_dias INTEGER;
+ALTER TABLE contas ADD COLUMN IF NOT EXISTS conta_origem_id INTEGER REFERENCES contas(id);
+
 -- Pilar 1: multiempresa (tenant)
 ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS empresa_id INTEGER;
 ALTER TABLE clientes ADD COLUMN IF NOT EXISTS empresa_id INTEGER;
@@ -189,6 +219,10 @@ ALTER TABLE produtos ADD COLUMN IF NOT EXISTS material VARCHAR(80);
 ALTER TABLE produtos ADD COLUMN IF NOT EXISTS banho VARCHAR(80);
 ALTER TABLE produtos ADD COLUMN IF NOT EXISTS tamanho VARCHAR(40);
 ALTER TABLE produtos ADD COLUMN IF NOT EXISTS peso_gramas NUMERIC(10,2);
+ALTER TABLE produtos ADD COLUMN IF NOT EXISTS foto_url TEXT;
+ALTER TABLE produtos ADD COLUMN IF NOT EXISTS marca VARCHAR(120);
+ALTER TABLE produtos ADD COLUMN IF NOT EXISTS fornecedor VARCHAR(150);
+ALTER TABLE produtos ADD COLUMN IF NOT EXISTS codigo_barras VARCHAR(80);
 
 UPDATE usuarios SET empresa_id = 1 WHERE empresa_id IS NULL;
 UPDATE clientes SET empresa_id = 1 WHERE empresa_id IS NULL;

@@ -4,8 +4,9 @@ import api from '../services/api';
 import toast from 'react-hot-toast';
 import Modal from '../components/Modal';
 import { formatCurrency, formatDate } from '../utils/format';
+import * as XLSX from 'xlsx';
 
-const EMPTY = { tipo: 'pagar', descricao: '', valor: '', vencimento: '', categoria: '', observacoes: '' };
+const EMPTY = { tipo: 'pagar', descricao: '', valor: '', vencimento: '', categoria: '', observacoes: '', recorrente: false, parcelas: 1, intervalo_dias: 30 };
 const STATUS_BADGE = { pendente: 'badge-yellow', pago: 'badge-green', cancelado: 'badge-gray', vencido: 'badge-red' };
 
 export default function Financeiro() {
@@ -20,6 +21,15 @@ export default function Financeiro() {
   const [form, setForm] = useState(EMPTY);
   const [loading, setLoading] = useState(false);
   const [actionLoadingId, setActionLoadingId] = useState(null);
+  const [contaPagamento, setContaPagamento] = useState(null);
+  const [busca, setBusca] = useState('');
+  const [vencimento, setVencimento] = useState('');
+  const [ordem, setOrdem] = useState('');
+  const [pagina, setPagina] = useState(1);
+  const [editando, setEditando] = useState(null);
+  const [reagendar, setReagendar] = useState(null);
+  const [fluxo, setFluxo] = useState([]);
+  const porPagina = 12;
 
   function load() {
     const params = new URLSearchParams();
@@ -27,11 +37,16 @@ export default function Financeiro() {
     if (status) params.append('status', status);
     if (dataInicio) params.append('data_inicio', dataInicio);
     if (dataFim) params.append('data_fim', dataFim);
+    if (busca) params.append('busca', busca);
+    if (vencimento) params.append('vencimento', vencimento);
+    if (ordem) params.append('ordem', ordem);
     api.get(`/financeiro?${params}`).then((r) => setContas(r.data));
     api.get('/financeiro/resumo').then((r) => setResumo(r.data));
+    api.get('/financeiro/fluxo').then((r) => setFluxo(r.data));
   }
 
-  useEffect(() => { load(); }, [tipo, status, dataInicio, dataFim]);
+  useEffect(() => { load(); }, [tipo, status, dataInicio, dataFim, busca, vencimento, ordem]);
+  useEffect(() => { setPagina(1); }, [tipo, status, dataInicio, dataFim, busca, vencimento, ordem]);
 
   useEffect(() => {
     const params = new URLSearchParams();
@@ -52,6 +67,9 @@ export default function Financeiro() {
     }, { total: 0, pendentes: 0, vencidas: 0, canceladas: 0 });
   }, [contas]);
 
+  const totalPaginas = Math.max(1, Math.ceil(contas.length / porPagina));
+  const contasPaginadas = contas.slice((pagina - 1) * porPagina, pagina * porPagina);
+
   async function handleSalvar(e) {
     e.preventDefault();
     setLoading(true);
@@ -67,11 +85,31 @@ export default function Financeiro() {
     }
   }
 
-  async function pagar(id) {
-    setActionLoadingId(id);
+  function pagar(conta) {
+    setContaPagamento({ ...conta, valorPagamento: Number(conta.valor) - Number(conta.valor_pago || 0) });
+  }
+
+  async function confirmarPagamento(e) {
+    e.preventDefault();
+    const valorPagamento = Number(contaPagamento.valorPagamento);
+    const saldo = Number(contaPagamento.valor) - Number(contaPagamento.valor_pago || 0);
+    if (!Number.isFinite(valorPagamento) || valorPagamento <= 0) {
+      toast.error('Informe um valor de pagamento maior que zero');
+      return;
+    }
+    if (valorPagamento > saldo) {
+      toast.error(`O valor não pode ser maior que o saldo de ${formatCurrency(saldo)}`);
+      return;
+    }
+    setActionLoadingId(contaPagamento.id);
     try {
-      await api.patch(`/financeiro/${id}/pagar`);
+      await api.patch(`/financeiro/${contaPagamento.id}/pagar`, {
+        valor: contaPagamento.valorPagamento,
+        forma_pagamento: contaPagamento.forma_pagamento,
+        data_pagamento: contaPagamento.data_pagamento,
+      });
       toast.success('Pagamento registrado!');
+      setContaPagamento(null);
       load();
     } catch (err) {
       toast.error(err.response?.data?.error || 'Erro ao registrar pagamento');
@@ -94,13 +132,71 @@ export default function Financeiro() {
     }
   }
 
+  async function salvarEdicao(e) {
+    e.preventDefault();
+    try {
+      await api.put(`/financeiro/${editando.id}`, editando);
+      toast.success('Conta atualizada!');
+      setEditando(null);
+      load();
+    } catch (err) {
+      toast.error(err.response?.data?.error || 'Erro ao atualizar conta');
+    }
+  }
+
+  async function confirmarReagendamento(e) {
+    e.preventDefault();
+    try {
+      await api.patch(`/financeiro/${reagendar.id}/reagendar`, { vencimento: reagendar.vencimento });
+      toast.success('Vencimento reagendado!');
+      setReagendar(null);
+      load();
+    } catch (err) {
+      toast.error(err.response?.data?.error || 'Erro ao reagendar');
+    }
+  }
+
+  async function estornar(id) {
+    if (!confirm('Estornar esta conta paga?')) return;
+    try {
+      await api.patch(`/financeiro/${id}/estornar`);
+      toast.success('Pagamento estornado!');
+      load();
+    } catch (err) {
+      toast.error(err.response?.data?.error || 'Erro ao estornar pagamento');
+    }
+  }
+
+  function exportarExcel() {
+    const linhas = contas.map((conta) => ({
+      Tipo: conta.tipo,
+      Descricao: conta.descricao,
+      Categoria: conta.categoria || '',
+      Cliente: conta.cliente_nome || '',
+      Valor: Number(conta.valor || 0),
+      Pago: Number(conta.valor_pago || 0),
+      Saldo: Number(conta.valor || 0) - Number(conta.valor_pago || 0),
+      Vencimento: formatDate(conta.vencimento),
+      Pagamento: formatDate(conta.pagamento),
+      Status: conta.status,
+      FormaPagamento: conta.forma_pagamento || '',
+    }));
+    const planilha = XLSX.utils.json_to_sheet(linhas);
+    const pasta = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(pasta, planilha, 'Financeiro');
+    XLSX.writeFile(pasta, `financeiro-${new Date().toISOString().slice(0, 10)}.xlsx`);
+  }
+
   const f = (field) => ({ value: form[field] || '', onChange: (e) => setForm((p) => ({ ...p, [field]: e.target.value })) });
 
   return (
     <div className="space-y-6">
       <div className="flex items-center justify-between">
         <h1 className="text-2xl font-bold text-gray-800">Financeiro</h1>
-        <button onClick={() => { setForm(EMPTY); setModal(true); }} className="btn-primary">+ Nova Conta</button>
+        <div className="flex gap-2">
+          <button onClick={exportarExcel} className="btn-secondary">Exportar Excel</button>
+          <button onClick={() => { setForm(EMPTY); setModal(true); }} className="btn-primary">+ Nova Conta</button>
+        </div>
       </div>
 
       {resumo && (
@@ -121,11 +217,60 @@ export default function Financeiro() {
             <p className="text-xs text-yellow-600 font-medium">Pago no Mês</p>
             <p className="text-xl font-bold text-yellow-700 mt-1">{formatCurrency(resumo.pago_mes)}</p>
           </div>
+          <div className="card border border-red-100 bg-red-50">
+            <p className="text-xs text-red-600 font-medium">Vencidas</p>
+            <p className="text-xl font-bold text-red-700 mt-1">{formatCurrency(resumo.receber_vencido + resumo.pagar_vencido)}</p>
+          </div>
+          <div className="card border border-amber-100 bg-amber-50">
+            <p className="text-xs text-amber-600 font-medium">Vencem hoje</p>
+            <p className="text-xl font-bold text-amber-700 mt-1">{resumo.vencem_hoje}</p>
+          </div>
+          <div className="card border border-blue-100 bg-blue-50">
+            <p className="text-xs text-blue-600 font-medium">Próximos 7 dias</p>
+            <p className="text-xl font-bold text-blue-700 mt-1">{resumo.vencem_7_dias}</p>
+          </div>
+        </div>
+      )}
+
+      {fluxo.length > 0 && (
+        <div className="card">
+          <h2 className="font-semibold text-gray-700">Fluxo de caixa realizado</h2>
+          <div className="mt-4 grid gap-2 md:grid-cols-2">
+            {fluxo.slice(-8).map((item) => (
+              <div key={`${item.data}-${item.tipo}`} className="flex items-center justify-between rounded-lg bg-gray-50 px-4 py-3 text-sm">
+                <span className="text-gray-500">{formatDate(item.data)}</span>
+                <span className={item.tipo === 'receber' ? 'font-semibold text-green-600' : 'font-semibold text-red-600'}>
+                  {item.tipo === 'receber' ? '+' : '-'} {formatCurrency(item.valor)}
+                </span>
+              </div>
+            ))}
+          </div>
         </div>
       )}
 
       <div className="card">
         <div className="flex flex-wrap gap-3 mb-4 items-end">
+          <div className="flex flex-col gap-1 flex-1 min-w-52">
+            <label className="text-xs font-medium text-gray-500">Buscar</label>
+            <input className="input" placeholder="Descrição, categoria ou cliente..." value={busca} onChange={(e) => setBusca(e.target.value)} />
+          </div>
+          <div className="flex flex-col gap-1">
+            <label className="text-xs font-medium text-gray-500">Vencimento</label>
+            <select className="input w-40" value={vencimento} onChange={(e) => setVencimento(e.target.value)}>
+              <option value="">Todos</option>
+              <option value="hoje">Vence hoje</option>
+              <option value="proximos">Próximos 7 dias</option>
+              <option value="atrasadas">Atrasadas</option>
+            </select>
+          </div>
+          <div className="flex flex-col gap-1">
+            <label className="text-xs font-medium text-gray-500">Ordenar</label>
+            <select className="input w-40" value={ordem} onChange={(e) => setOrdem(e.target.value)}>
+              <option value="">Vencimento</option>
+              <option value="valor">Maior valor</option>
+              <option value="descricao">Descrição</option>
+            </select>
+          </div>
           <div className="flex flex-col gap-1">
             <label className="text-xs font-medium text-gray-500">Data inicial</label>
             <input className="input w-40" type="date" value={dataInicio} onChange={(e) => setDataInicio(e.target.value)} />
@@ -150,7 +295,7 @@ export default function Financeiro() {
           </div>
           <button
             type="button"
-            onClick={() => { setTipo(''); setStatus(''); setDataInicio(''); setDataFim(''); }}
+            onClick={() => { setTipo(''); setStatus(''); setDataInicio(''); setDataFim(''); setBusca(''); setVencimento(''); setOrdem(''); }}
             className="btn-secondary btn-sm"
           >
             Limpar filtros
@@ -188,20 +333,34 @@ export default function Financeiro() {
               </tr>
             </thead>
             <tbody className="divide-y divide-gray-100">
-              {contas.map((c) => (
+              {contasPaginadas.map((c) => (
                 <tr key={c.id} className="hover:bg-gray-50">
                   <td className="table-cell"><span className={`badge ${c.tipo === 'receber' ? 'badge-green' : 'badge-red'}`}>{c.tipo}</span></td>
                   <td className="table-cell font-medium">{c.descricao}</td>
-                  <td className="table-cell font-semibold">{formatCurrency(c.valor)}</td>
+                  <td className="table-cell">
+                    <div className="font-semibold">{formatCurrency(c.valor)}</div>
+                    {Number(c.valor_pago || 0) > 0 && Number(c.valor_pago || 0) < Number(c.valor) && (
+                      <div className="text-xs text-amber-600">Pago: {formatCurrency(c.valor_pago)} · Saldo: {formatCurrency(Number(c.valor) - Number(c.valor_pago))}</div>
+                    )}
+                  </td>
                   <td className="table-cell">{formatDate(c.vencimento)}</td>
                   <td className="table-cell">{formatDate(c.pagamento)}</td>
                   <td className="table-cell"><span className={`badge ${STATUS_BADGE[c.status]}`}>{c.status}</span></td>
                   <td className="table-cell">
                     <div className="flex gap-2">
-                      {c.status === 'pendente' && (
-                        <button onClick={() => pagar(c.id)} disabled={actionLoadingId === c.id} className="btn-success btn-sm">
+                      {(c.status === 'pendente' || c.status === 'vencido') && (
+                        <button onClick={() => pagar(c)} disabled={actionLoadingId === c.id} className="btn-success btn-sm">
                           {actionLoadingId === c.id ? 'Processando...' : 'Pagar'}
                         </button>
+                      )}
+                      {c.status === 'pago' && (
+                        <button onClick={() => estornar(c.id)} className="btn-secondary btn-sm">Estornar</button>
+                      )}
+                      {c.status !== 'pago' && c.status !== 'cancelado' && (
+                        <>
+                          <button onClick={() => setEditando({ ...c })} className="btn-secondary btn-sm">Editar</button>
+                          <button onClick={() => setReagendar({ id: c.id, vencimento: c.vencimento?.slice(0, 10) || '' })} className="btn-secondary btn-sm">Reagendar</button>
+                        </>
                       )}
                       {c.status !== 'cancelado' && (
                         <button onClick={() => cancelar(c.id)} disabled={actionLoadingId === c.id} className="btn-secondary btn-sm">
@@ -216,6 +375,15 @@ export default function Financeiro() {
             </tbody>
           </table>
         </div>
+        {contas.length > porPagina && (
+          <div className="mt-4 flex items-center justify-between">
+            <p className="text-sm text-gray-500">Página {pagina} de {totalPaginas}</p>
+            <div className="flex gap-2">
+              <button disabled={pagina <= 1} onClick={() => setPagina((p) => p - 1)} className="btn-secondary btn-sm">Anterior</button>
+              <button disabled={pagina >= totalPaginas} onClick={() => setPagina((p) => p + 1)} className="btn-secondary btn-sm">Próxima</button>
+            </div>
+          </div>
+        )}
       </div>
 
       {modal && (
@@ -245,6 +413,24 @@ export default function Financeiro() {
                 <label className="label">Vencimento *</label>
                 <input className="input" type="date" {...f('vencimento')} required />
               </div>
+              <div>
+                <label className="label">
+                  <input type="checkbox" className="mr-2" checked={form.recorrente} onChange={(e) => setForm((prev) => ({ ...prev, recorrente: e.target.checked }))} />
+                  Conta recorrente
+                </label>
+              </div>
+              {form.recorrente && (
+                <>
+                  <div>
+                    <label className="label">Parcelas / repetições</label>
+                    <input className="input" type="number" min="1" max="60" value={form.parcelas} onChange={(e) => setForm((prev) => ({ ...prev, parcelas: e.target.value }))} />
+                  </div>
+                  <div>
+                    <label className="label">Intervalo em dias</label>
+                    <input className="input" type="number" min="1" max="365" value={form.intervalo_dias} onChange={(e) => setForm((prev) => ({ ...prev, intervalo_dias: e.target.value }))} />
+                  </div>
+                </>
+              )}
               <div className="col-span-2">
                 <label className="label">Observações</label>
                 <textarea className="input" rows={2} {...f('observacoes')} />
@@ -253,6 +439,91 @@ export default function Financeiro() {
             <div className="flex justify-end gap-3">
               <button type="button" onClick={() => setModal(false)} className="btn-secondary">Cancelar</button>
               <button type="submit" disabled={loading} className="btn-primary">{loading ? 'Salvando...' : 'Salvar'}</button>
+            </div>
+          </form>
+        </Modal>
+      )}
+      {contaPagamento && (
+        <Modal title="Registrar pagamento" onClose={() => setContaPagamento(null)} size="sm">
+          <form onSubmit={confirmarPagamento} className="space-y-4">
+            <p className="text-sm text-gray-700">
+              {contaPagamento.descricao} — Saldo: <strong>{formatCurrency(Number(contaPagamento.valor) - Number(contaPagamento.valor_pago || 0))}</strong>
+            </p>
+            <div>
+              <label className="label">Valor recebido/pago</label>
+              <input
+                type="number"
+                min="0.01"
+                step="0.01"
+                max={Number(contaPagamento.valor) - Number(contaPagamento.valor_pago || 0)}
+                className="input"
+                value={contaPagamento.valorPagamento}
+                onChange={(e) => setContaPagamento((prev) => ({ ...prev, valorPagamento: e.target.value }))}
+                required
+              />
+            </div>
+            <div>
+              <label className="label">Forma de pagamento</label>
+              <select className="input" value={contaPagamento.forma_pagamento || ''} onChange={(e) => setContaPagamento((prev) => ({ ...prev, forma_pagamento: e.target.value }))}>
+                <option value="">Não informado</option>
+                {['Dinheiro', 'PIX', 'Cartão de Crédito', 'Cartão de Débito', 'Boleto', 'Transferência', 'Cheque'].map((forma) => <option key={forma}>{forma}</option>)}
+              </select>
+            </div>
+            <div>
+              <label className="label">Data do pagamento</label>
+              <input type="date" className="input" value={contaPagamento.data_pagamento || new Date().toISOString().slice(0, 10)} onChange={(e) => setContaPagamento((prev) => ({ ...prev, data_pagamento: e.target.value }))} />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setContaPagamento(null)} className="btn-secondary">Voltar</button>
+              <button type="submit" disabled={actionLoadingId === contaPagamento.id} className="btn-primary">
+                {actionLoadingId === contaPagamento.id ? 'Processando...' : 'Confirmar'}
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
+      {reagendar && (
+        <Modal title="Reagendar vencimento" onClose={() => setReagendar(null)} size="sm">
+          <form onSubmit={confirmarReagendamento} className="space-y-4">
+            <div>
+              <label className="label">Novo vencimento</label>
+              <input type="date" className="input" value={reagendar.vencimento} onChange={(e) => setReagendar((prev) => ({ ...prev, vencimento: e.target.value }))} required />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setReagendar(null)} className="btn-secondary">Cancelar</button>
+              <button type="submit" className="btn-primary">Reagendar</button>
+            </div>
+          </form>
+        </Modal>
+      )}
+      {editando && (
+        <Modal title="Editar conta" onClose={() => setEditando(null)} size="md">
+          <form onSubmit={salvarEdicao} className="space-y-4">
+            <div className="grid gap-4 md:grid-cols-2">
+              <div className="md:col-span-2">
+                <label className="label">Descrição</label>
+                <input className="input" value={editando.descricao || ''} onChange={(e) => setEditando((prev) => ({ ...prev, descricao: e.target.value }))} required />
+              </div>
+              <div>
+                <label className="label">Valor</label>
+                <input type="number" min="0.01" step="0.01" className="input" value={editando.valor || ''} onChange={(e) => setEditando((prev) => ({ ...prev, valor: e.target.value }))} required />
+              </div>
+              <div>
+                <label className="label">Vencimento</label>
+                <input type="date" className="input" value={editando.vencimento?.slice(0, 10) || ''} onChange={(e) => setEditando((prev) => ({ ...prev, vencimento: e.target.value }))} required />
+              </div>
+              <div>
+                <label className="label">Categoria</label>
+                <input className="input" value={editando.categoria || ''} onChange={(e) => setEditando((prev) => ({ ...prev, categoria: e.target.value }))} />
+              </div>
+              <div className="md:col-span-2">
+                <label className="label">Observações</label>
+                <textarea className="input" rows={2} value={editando.observacoes || ''} onChange={(e) => setEditando((prev) => ({ ...prev, observacoes: e.target.value }))} />
+              </div>
+            </div>
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setEditando(null)} className="btn-secondary">Cancelar</button>
+              <button type="submit" className="btn-primary">Salvar alterações</button>
             </div>
           </form>
         </Modal>

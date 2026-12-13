@@ -8,7 +8,7 @@ function toNumber(value) {
 async function listar(req, res) {
   try {
     const empresaId = req.empresaId;
-    const { status, data_inicio, data_fim, somente_inconsistencias } = req.query;
+    const { status, data_inicio, data_fim, somente_inconsistencias, busca, ordem } = req.query;
     const inconsistenciaExpr = `EXISTS (
       WITH item_q AS (
         SELECT iv.produto_id, SUM(iv.quantidade) AS item_qtd
@@ -50,12 +50,60 @@ async function listar(req, res) {
     if (status) { params.push(status); query += ` AND v.status = $${params.length}`; }
     if (data_inicio) { params.push(data_inicio); query += ` AND v.criado_em >= $${params.length}`; }
     if (data_fim) { params.push(data_fim); query += ` AND v.criado_em <= $${params.length}`; }
+    if (busca) {
+      params.push(`%${String(busca).trim().toLowerCase()}%`);
+      query += ` AND (
+        LOWER(COALESCE(c.nome, '')) LIKE $${params.length}
+        OR LOWER(COALESCE(v.numero, '')) LIKE $${params.length}
+        OR CAST(v.id AS TEXT) LIKE $${params.length}
+        OR LOWER(COALESCE(v.forma_pagamento, '')) LIKE $${params.length}
+      )`;
+    }
     if (somente_inconsistencias === 'true') {
       query += ` AND ${inconsistenciaExpr}`;
     }
-    query += ' ORDER BY v.criado_em DESC';
+    const orderBy = {
+      antigo: 'v.criado_em ASC',
+      maior: 'v.total DESC',
+      menor: 'v.total ASC',
+      status: 'v.status ASC, v.criado_em DESC',
+    };
+    query += ` ORDER BY ${orderBy[ordem] || 'v.criado_em DESC'}`;
     const { rows } = await pool.query(query, params);
     res.json(rows);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+}
+
+async function resumoVendas(req, res) {
+  try {
+    const empresaId = req.empresaId;
+    const { data_inicio, data_fim } = req.query;
+    const params = [empresaId];
+    let where = 'WHERE v.empresa_id = $1';
+
+    if (data_inicio) {
+      params.push(data_inicio);
+      where += ` AND DATE(v.criado_em) >= $${params.length}`;
+    }
+    if (data_fim) {
+      params.push(data_fim);
+      where += ` AND DATE(v.criado_em) <= $${params.length}`;
+    }
+
+    const { rows: [resumo] } = await pool.query(
+      `SELECT
+         COUNT(*)::int AS total_vendas,
+         COUNT(*) FILTER (WHERE v.status = 'aberta')::int AS abertas,
+         COUNT(*) FILTER (WHERE v.status = 'fechada')::int AS fechadas,
+         COUNT(*) FILTER (WHERE v.status = 'cancelada')::int AS canceladas,
+         COALESCE(SUM(v.total) FILTER (WHERE v.status != 'cancelada'), 0)::numeric(12,2) AS faturamento,
+         COALESCE(AVG(v.total) FILTER (WHERE v.status != 'cancelada'), 0)::numeric(12,2) AS ticket_medio
+       FROM vendas v ${where}`,
+      params
+    );
+    res.json(resumo);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -212,6 +260,7 @@ async function criar(req, res) {
     await client.query('BEGIN');
 
     const itensNormalizados = [];
+    const produtosAgregados = new Set();
     let subtotal = 0;
 
     for (const item of itens) {
@@ -222,6 +271,10 @@ async function criar(req, res) {
       if (!produtoId || !Number.isFinite(quantidade) || quantidade <= 0) {
         throw new Error('Item inválido: informe produto e quantidade maior que zero');
       }
+      if (produtosAgregados.has(produtoId)) {
+        throw new Error('Não é permitido incluir o mesmo produto mais de uma vez');
+      }
+      produtosAgregados.add(produtoId);
 
       const { rows: [produto] } = await client.query(
         `SELECT id, nome, preco FROM produtos WHERE id = $1 AND empresa_id = $2 AND ativo = true`,
@@ -273,6 +326,10 @@ async function criar(req, res) {
       [empresaId, cliente_id, req.usuario.id, subtotal, descontoVenda, total, forma_pagamento, observacoes]
     );
 
+    const ano = new Date(venda.criado_em).getUTCFullYear();
+    const numero = `VND-${ano}-${String(venda.id).padStart(6, '0')}`;
+    await client.query('UPDATE vendas SET numero=$1 WHERE id=$2 AND empresa_id=$3', [numero, venda.id, empresaId]);
+
     for (const item of itensNormalizados) {
       await client.query(
         `INSERT INTO itens_venda (empresa_id, venda_id, produto_id, quantidade, preco_unitario, desconto, total) VALUES ($1,$2,$3,$4,$5,$6,$7)`,
@@ -297,6 +354,125 @@ async function criar(req, res) {
 
     await client.query('COMMIT');
     res.status(201).json(venda);
+  } catch (err) {
+    await client.query('ROLLBACK');
+    res.status(400).json({ error: err.message });
+  } finally {
+    client.release();
+  }
+}
+
+async function editar(req, res) {
+  const client = await pool.connect();
+  try {
+    const vendaId = Number(req.params.id);
+    const empresaId = req.empresaId;
+    const { cliente_id, itens, desconto = 0, forma_pagamento, observacoes } = req.body;
+
+    await client.query('BEGIN');
+    const { rows: [venda] } = await client.query(
+      'SELECT * FROM vendas WHERE id = $1 AND empresa_id = $2 FOR UPDATE',
+      [vendaId, empresaId]
+    );
+    if (!venda) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Venda não encontrada' });
+    }
+    if (venda.status !== 'aberta') {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: 'Somente vendas abertas podem ser editadas' });
+    }
+    if (!Array.isArray(itens) || itens.length === 0) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: 'Adicione pelo menos um item' });
+    }
+
+    const itensNormalizados = [];
+    const produtosAgregados = new Map();
+    let subtotal = 0;
+
+    for (const item of itens) {
+      const produtoId = Number(item.produto_id);
+      const quantidade = toNumber(item.quantidade);
+      const descontoItem = Math.max(0, toNumber(item.desconto || 0));
+      if (!produtoId || !Number.isFinite(quantidade) || quantidade <= 0) {
+        throw new Error('Item inválido: informe produto e quantidade maior que zero');
+      }
+      produtosAgregados.set(produtoId, (produtosAgregados.get(produtoId) || 0) + quantidade);
+
+      const { rows: [produto] } = await client.query(
+        'SELECT id, nome, preco FROM produtos WHERE id = $1 AND empresa_id = $2 AND ativo = true',
+        [produtoId, empresaId]
+      );
+      if (!produto) throw new Error(`Produto ${produtoId} não encontrado ou inativo`);
+
+      const precoUnitario = toNumber(produto.preco);
+      const bruto = quantidade * precoUnitario;
+      if (descontoItem > bruto) throw new Error(`Desconto inválido no item ${produto.nome}`);
+      subtotal += bruto - descontoItem;
+      itensNormalizados.push({ produto_id: produtoId, nome: produto.nome, quantidade, preco_unitario: precoUnitario, desconto: descontoItem, total: bruto - descontoItem });
+    }
+
+    if (produtosAgregados.size !== itens.length) {
+      throw new Error('Não permita produtos duplicados em uma venda');
+    }
+
+    const descontoVenda = Math.max(0, toNumber(desconto || 0));
+    if (descontoVenda > subtotal) throw new Error('Desconto total não pode ser maior que o subtotal');
+    const total = subtotal - descontoVenda;
+
+    const { rows: itensAntigos } = await client.query(
+      'SELECT produto_id, quantidade FROM itens_venda WHERE venda_id = $1 AND empresa_id = $2',
+      [vendaId, empresaId]
+    );
+    for (const item of itensAntigos) {
+      await client.query(
+        'UPDATE estoque SET quantidade = quantidade + $1, atualizado_em = NOW() WHERE produto_id = $2 AND empresa_id = $3',
+        [item.quantidade, item.produto_id, empresaId]
+      );
+    }
+
+    await client.query('DELETE FROM movimentacoes_estoque WHERE empresa_id = $1 AND motivo = $2', [empresaId, `Venda #${vendaId}`]);
+    await client.query('DELETE FROM itens_venda WHERE venda_id = $1 AND empresa_id = $2', [vendaId, empresaId]);
+
+    for (const item of itensNormalizados) {
+      const { rows: [estoque] } = await client.query(
+        'SELECT quantidade FROM estoque WHERE produto_id = $1 AND empresa_id = $2 FOR UPDATE',
+        [item.produto_id, empresaId]
+      );
+      const estoqueAtual = toNumber(estoque?.quantidade || 0);
+      if (item.quantidade > estoqueAtual) throw new Error(`Estoque insuficiente para ${item.nome}. Disponível: ${estoqueAtual}`);
+
+      await client.query(
+        'INSERT INTO itens_venda (empresa_id, venda_id, produto_id, quantidade, preco_unitario, desconto, total) VALUES ($1,$2,$3,$4,$5,$6,$7)',
+        [empresaId, vendaId, item.produto_id, item.quantidade, item.preco_unitario, item.desconto, item.total]
+      );
+      await client.query(
+        'UPDATE estoque SET quantidade = quantidade - $1, atualizado_em = NOW() WHERE produto_id = $2 AND empresa_id = $3',
+        [item.quantidade, item.produto_id, empresaId]
+      );
+      await client.query(
+        `INSERT INTO movimentacoes_estoque (empresa_id, produto_id, tipo, quantidade, motivo, usuario_id)
+         VALUES ($1,$2,'saida',$3,'Venda #' || $4,$5)`,
+        [empresaId, item.produto_id, item.quantidade, vendaId, req.usuario.id]
+      );
+    }
+
+    const { rows: [atualizada] } = await client.query(
+      `UPDATE vendas
+       SET cliente_id=$1, subtotal=$2, desconto=$3, total=$4, forma_pagamento=$5, observacoes=$6, atualizado_em=NOW()
+       WHERE id=$7 AND empresa_id=$8 RETURNING *`,
+      [cliente_id || null, subtotal, descontoVenda, total, forma_pagamento, observacoes, vendaId, empresaId]
+    );
+
+    await client.query(
+      `UPDATE contas SET descricao=$1, valor=$2, cliente_id=$3
+       WHERE empresa_id=$4 AND venda_id=$5 AND tipo='receber' AND status='pendente'`,
+      [`Venda #${atualizada.numero || vendaId}`, total, cliente_id || null, empresaId, vendaId]
+    );
+
+    await client.query('COMMIT');
+    res.json(atualizada);
   } catch (err) {
     await client.query('ROLLBACK');
     res.status(400).json({ error: err.message });
@@ -380,6 +556,8 @@ module.exports = {
   listar,
   buscar,
   criar,
+  editar,
+  resumoVendas,
   atualizarStatus,
   relatorioResumo,
   relatorioPorProduto,

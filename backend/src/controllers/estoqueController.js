@@ -3,8 +3,10 @@ const { pool } = require('../config/database');
 async function listar(req, res) {
   try {
     const { rows } = await pool.query(
-      `SELECT e.*, p.nome as produto_nome, p.unidade, p.codigo
+      `SELECT e.*, p.nome as produto_nome, p.unidade, p.codigo, p.categoria_id,
+              p.marca, p.fornecedor, p.custo, p.preco, c.nome as categoria_nome
        FROM estoque e JOIN produtos p ON p.id = e.produto_id
+       LEFT JOIN categorias c ON c.id = p.categoria_id AND c.empresa_id = p.empresa_id
        WHERE e.empresa_id = $1 AND p.empresa_id = $1 AND p.ativo = true ORDER BY p.nome`,
       [req.empresaId]
     );
@@ -30,7 +32,12 @@ async function estoqueBaixo(req, res) {
 
 async function movimentar(req, res) {
   const empresaId = req.empresaId;
-  const { produto_id, tipo, quantidade, motivo } = req.body;
+  const { produto_id, tipo, quantidade, motivo, observacao } = req.body;
+  const quantidadeNormalizada = Number(quantidade);
+  if (!produto_id || !['entrada', 'saida'].includes(tipo) || !Number.isFinite(quantidadeNormalizada) || quantidadeNormalizada <= 0) {
+    return res.status(400).json({ error: 'Dados de movimentação inválidos' });
+  }
+  const motivoCompleto = [motivo, observacao].filter((valor) => String(valor || '').trim()).join(' - ').slice(0, 100);
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -43,11 +50,11 @@ async function movimentar(req, res) {
     const op = tipo === 'entrada' ? '+' : '-';
     await client.query(
       `UPDATE estoque SET quantidade = quantidade ${op} $1, atualizado_em = NOW() WHERE produto_id = $2 AND empresa_id = $3`,
-      [quantidade, produto_id, empresaId]
+      [quantidadeNormalizada, produto_id, empresaId]
     );
     const { rows } = await client.query(
       `INSERT INTO movimentacoes_estoque (empresa_id, produto_id, tipo, quantidade, motivo, usuario_id) VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
-      [empresaId, produto_id, tipo, quantidade, motivo, req.usuario.id]
+      [empresaId, produto_id, tipo, quantidadeNormalizada, motivoCompleto || null, req.usuario.id]
     );
     await client.query('COMMIT');
     res.status(201).json(rows[0]);
@@ -81,4 +88,55 @@ async function historico(req, res) {
   }
 }
 
-module.exports = { listar, estoqueBaixo, movimentar, historico };
+async function estornar(req, res) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const { rows: [movimento] } = await client.query(
+      `SELECT * FROM movimentacoes_estoque
+       WHERE id=$1 AND empresa_id=$2 AND COALESCE(estornado,false)=false`,
+      [req.params.id, req.empresaId]
+    );
+    if (!movimento) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Movimentação não encontrada ou já estornada' });
+    }
+
+    if (movimento.tipo === 'entrada') {
+      const { rows: [estoque] } = await client.query(
+        'SELECT quantidade FROM estoque WHERE produto_id=$1 AND empresa_id=$2',
+        [movimento.produto_id, req.empresaId]
+      );
+      if (!estoque || Number(estoque.quantidade) < Number(movimento.quantidade)) {
+        throw new Error('Estoque insuficiente para estornar esta entrada');
+      }
+    }
+
+    const tipoEstorno = movimento.tipo === 'entrada' ? 'saida' : 'entrada';
+    const operador = tipoEstorno === 'entrada' ? '+' : '-';
+    await client.query(
+      `UPDATE estoque SET quantidade=quantidade ${operador} $1, atualizado_em=NOW()
+       WHERE produto_id=$2 AND empresa_id=$3`,
+      [movimento.quantidade, movimento.produto_id, req.empresaId]
+    );
+    await client.query(
+      'UPDATE movimentacoes_estoque SET estornado=true WHERE id=$1 AND empresa_id=$2',
+      [movimento.id, req.empresaId]
+    );
+    const { rows: [novo] } = await client.query(
+      `INSERT INTO movimentacoes_estoque
+       (empresa_id, produto_id, tipo, quantidade, motivo, usuario_id)
+       VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
+      [req.empresaId, movimento.produto_id, tipoEstorno, movimento.quantidade, `Estorno da movimentação #${movimento.id}`, req.usuario.id]
+    );
+    await client.query('COMMIT');
+    res.status(201).json(novo);
+  } catch (err) {
+    await client.query('ROLLBACK');
+    res.status(400).json({ error: err.message });
+  } finally {
+    client.release();
+  }
+}
+
+module.exports = { listar, estoqueBaixo, movimentar, historico, estornar };

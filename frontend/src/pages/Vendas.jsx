@@ -1,9 +1,10 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import api from '../services/api';
 import toast from 'react-hot-toast';
 import Modal from '../components/Modal';
 import { formatCurrency, formatDate } from '../utils/format';
+import * as XLSX from 'xlsx';
 
 const STATUS_BADGE = { aberta: 'badge-blue', fechada: 'badge-green', cancelada: 'badge-red' };
 
@@ -75,6 +76,14 @@ export default function Vendas() {
   const [somenteInconsistencias, setSomenteInconsistencias] = useState(searchParams.get('somente_inconsistencias') === 'true');
   const [detalheVenda, setDetalheVenda] = useState(null);
   const [loadingDetalhe, setLoadingDetalhe] = useState(false);
+  const [busca, setBusca] = useState('');
+  const [ordem, setOrdem] = useState('recente');
+  const [pagina, setPagina] = useState(1);
+  const [resumo, setResumo] = useState(null);
+  const [cancelarAlvo, setCancelarAlvo] = useState(null);
+  const [editando, setEditando] = useState(null);
+  const [editLoading, setEditLoading] = useState(false);
+  const porPagina = 10;
 
   function load() {
     const params = new URLSearchParams();
@@ -83,10 +92,14 @@ export default function Vendas() {
     if (dataFim) params.set('data_fim', dataFim);
     if (somenteInconsistencias) params.set('somente_inconsistencias', 'true');
     const query = params.toString();
-    api.get(`/vendas${query ? `?${query}` : ''}`).then((r) => setVendas(r.data));
+    if (busca) params.set('busca', busca);
+    if (ordem !== 'recente') params.set('ordem', ordem);
+    api.get(`/vendas${params.toString() ? `?${params.toString()}` : ''}`).then((r) => setVendas(r.data));
+    api.get(`/vendas/resumo${query ? `?${query}` : ''}`).then((r) => setResumo(r.data));
   }
 
-  useEffect(() => { load(); }, [status, dataInicio, dataFim, somenteInconsistencias]);
+  useEffect(() => { load(); }, [status, dataInicio, dataFim, somenteInconsistencias, busca, ordem]);
+  useEffect(() => { setPagina(1); }, [status, dataInicio, dataFim, somenteInconsistencias, busca, ordem]);
 
   useEffect(() => {
     const params = new URLSearchParams();
@@ -108,10 +121,11 @@ export default function Vendas() {
   }
 
   async function cancelarVenda(id) {
-    if (!confirm('Cancelar venda? O estoque será devolvido automaticamente.')) return;
     try {
       await api.patch(`/vendas/${id}/status`, { status: 'cancelada' });
       toast.success('Venda cancelada com devolução de estoque');
+      setCancelarAlvo(null);
+      setDetalheVenda(null);
       load();
     } catch (err) {
       toast.error(err.response?.data?.error || 'Erro ao cancelar venda');
@@ -130,15 +144,116 @@ export default function Vendas() {
     }
   }
 
+  function abrirEdicao(venda) {
+    setEditando({
+      id: venda.id,
+      cliente_id: venda.cliente_id || '',
+      forma_pagamento: venda.forma_pagamento || '',
+      desconto: Number(venda.desconto || 0),
+      observacoes: venda.observacoes || '',
+      itens: (venda.itens || []).map((item) => ({
+        produto_id: item.produto_id,
+        nome: item.produto_nome,
+        quantidade: Number(item.quantidade),
+        preco_unitario: Number(item.preco_unitario),
+        desconto: Number(item.desconto || 0),
+      })),
+    });
+  }
+
+  async function salvarEdicao(e) {
+    e.preventDefault();
+    setEditLoading(true);
+    try {
+      await api.put(`/vendas/${editando.id}`, editando);
+      toast.success('Venda atualizada!');
+      setEditando(null);
+      setDetalheVenda(null);
+      load();
+    } catch (err) {
+      toast.error(err.response?.data?.error || 'Erro ao editar venda');
+    } finally {
+      setEditLoading(false);
+    }
+  }
+
+  async function editarVenda(id) {
+    try {
+      const { data } = await api.get(`/vendas/${id}`);
+      if (data.status !== 'aberta') {
+        toast.error('Somente vendas abertas podem ser editadas');
+        return;
+      }
+      abrirEdicao(data);
+    } catch (err) {
+      toast.error(err.response?.data?.error || 'Erro ao carregar venda');
+    }
+  }
+
+  function exportarExcel() {
+    const linhas = vendas.map((venda) => ({
+      Venda: venda.numero || `#${venda.id}`,
+      Cliente: venda.cliente_nome || 'Consumidor final',
+      Data: formatDate(venda.criado_em),
+      Total: Number(venda.total || 0),
+      Pagamento: venda.forma_pagamento || '',
+      Status: venda.status,
+    }));
+    const planilha = XLSX.utils.json_to_sheet(linhas);
+    const pasta = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(pasta, planilha, 'Vendas');
+    XLSX.writeFile(pasta, `vendas-${new Date().toISOString().slice(0, 10)}.xlsx`);
+  }
+
+  const vendasPaginadas = useMemo(() => {
+    const inicio = (pagina - 1) * porPagina;
+    return vendas.slice(inicio, inicio + porPagina);
+  }, [vendas, pagina]);
+  const totalPaginas = Math.max(1, Math.ceil(vendas.length / porPagina));
+
   return (
     <div className="space-y-6">
       <div className="flex items-center justify-between">
         <h1 className="text-2xl font-bold text-gray-800">Vendas</h1>
-        <Link to="/vendas/nova" className="btn-primary">+ Nova Venda</Link>
+        <div className="flex gap-2">
+          <button type="button" onClick={exportarExcel} disabled={!vendas.length} className="btn-secondary">Exportar Excel</button>
+          <button type="button" onClick={() => window.print()} className="btn-secondary">Imprimir</button>
+          <Link to="/vendas/nova" className="btn-primary">+ Nova Venda</Link>
+        </div>
       </div>
+
+      {resumo && (
+        <div className="grid grid-cols-2 lg:grid-cols-6 gap-3">
+          <div className="card p-4"><p className="text-xs text-gray-500">Total</p><p className="mt-1 text-lg font-bold">{resumo.total_vendas}</p></div>
+          <div className="card p-4"><p className="text-xs text-blue-600">Abertas</p><p className="mt-1 text-lg font-bold text-blue-700">{resumo.abertas}</p></div>
+          <div className="card p-4"><p className="text-xs text-green-600">Fechadas</p><p className="mt-1 text-lg font-bold text-green-700">{resumo.fechadas}</p></div>
+          <div className="card p-4"><p className="text-xs text-red-600">Canceladas</p><p className="mt-1 text-lg font-bold text-red-700">{resumo.canceladas}</p></div>
+          <div className="card p-4"><p className="text-xs text-gray-500">Faturamento</p><p className="mt-1 text-lg font-bold text-green-700">{formatCurrency(resumo.faturamento)}</p></div>
+          <div className="card p-4"><p className="text-xs text-gray-500">Ticket médio</p><p className="mt-1 text-lg font-bold text-blue-700">{formatCurrency(resumo.ticket_medio)}</p></div>
+        </div>
+      )}
 
       <div className="card">
         <div className="flex flex-wrap items-end gap-3 mb-4">
+          <div className="flex flex-col gap-1 flex-1 min-w-52">
+            <label className="text-xs font-medium text-gray-500">Pesquisar venda</label>
+            <input
+              className="input"
+              placeholder="Número, cliente ou pagamento..."
+              value={busca}
+              onChange={(e) => setBusca(e.target.value)}
+            />
+          </div>
+          <div className="flex flex-col gap-1">
+            <label className="text-xs font-medium text-gray-500">Ordenar por</label>
+            <select className="input w-44" value={ordem} onChange={(e) => setOrdem(e.target.value)}>
+              <option value="recente">Mais recentes</option>
+              <option value="antigo">Mais antigas</option>
+              <option value="maior">Maior valor</option>
+              <option value="menor">Menor valor</option>
+              <option value="status">Status</option>
+            </select>
+          </div>
           <div className="flex flex-col gap-1">
             <label className="text-xs font-medium text-gray-500">Data inicial</label>
             <input className="input w-40" type="date" value={dataInicio} onChange={(e) => setDataInicio(e.target.value)} />
@@ -162,7 +277,7 @@ export default function Vendas() {
           </button>
           <button
             type="button"
-            onClick={() => { setStatus(''); setDataInicio(''); setDataFim(''); setSomenteInconsistencias(false); }}
+            onClick={() => { setStatus(''); setDataInicio(''); setDataFim(''); setSomenteInconsistencias(false); setBusca(''); setOrdem('recente'); }}
             className="btn btn-sm btn-secondary"
           >
             Limpar filtros
@@ -182,9 +297,9 @@ export default function Vendas() {
               </tr>
             </thead>
             <tbody className="divide-y divide-gray-100">
-              {vendas.map((v) => (
+              {vendasPaginadas.map((v) => (
                 <tr key={v.id} className="hover:bg-gray-50">
-                  <td className="table-cell font-mono text-gray-400">#{v.id}</td>
+                  <td className="table-cell font-mono text-gray-500">{v.numero || `#${v.id}`}</td>
                   <td className="table-cell font-medium">{v.cliente_nome || 'Consumidor'}</td>
                   <td className="table-cell">{formatDate(v.criado_em)}</td>
                   <td className="table-cell font-semibold text-green-600">{formatCurrency(v.total)}</td>
@@ -203,8 +318,11 @@ export default function Vendas() {
                       {v.status === 'aberta' && (
                         <button onClick={() => fecharVenda(v.id)} className="btn-success btn-sm">Fechar</button>
                       )}
+                      {v.status === 'aberta' && (
+                        <button onClick={() => editarVenda(v.id)} className="btn-secondary btn-sm">Editar</button>
+                      )}
                       {v.status !== 'cancelada' && (
-                        <button onClick={() => cancelarVenda(v.id)} className="btn-danger btn-sm">Cancelar</button>
+                        <button onClick={() => setCancelarAlvo(v)} className="btn-danger btn-sm">Cancelar</button>
                       )}
                     </div>
                   </td>
@@ -214,6 +332,17 @@ export default function Vendas() {
             </tbody>
           </table>
         </div>
+        {vendas.length > porPagina && (
+          <div className="mt-4 flex items-center justify-between">
+            <p className="text-sm text-gray-500">
+              Página {pagina} de {totalPaginas}
+            </p>
+            <div className="flex gap-2">
+              <button type="button" disabled={pagina <= 1} onClick={() => setPagina((p) => p - 1)} className="btn-secondary btn-sm">Anterior</button>
+              <button type="button" disabled={pagina >= totalPaginas} onClick={() => setPagina((p) => p + 1)} className="btn-secondary btn-sm">Próxima</button>
+            </div>
+          </div>
+        )}
       </div>
 
       {detalheVenda && (
@@ -326,7 +455,100 @@ export default function Vendas() {
                 </table>
               </div>
             </div>
+            {detalheVenda.observacoes && (
+              <div className="border-t pt-4">
+                <h3 className="font-semibold text-gray-700 mb-1">Observações</h3>
+                <p className="text-sm text-gray-600 whitespace-pre-wrap">{detalheVenda.observacoes}</p>
+              </div>
+            )}
+            <div className="flex justify-end gap-2 border-t pt-4">
+              {detalheVenda.status === 'aberta' && (
+                <>
+                  <button type="button" onClick={() => abrirEdicao(detalheVenda)} className="btn-secondary btn-sm">Editar</button>
+                  <button type="button" onClick={() => fecharVenda(detalheVenda.id)} className="btn-success btn-sm">Fechar</button>
+                </>
+              )}
+              {detalheVenda.status !== 'cancelada' && (
+                <button type="button" onClick={() => setCancelarAlvo(detalheVenda)} className="btn-danger btn-sm">Cancelar</button>
+              )}
+              <button type="button" onClick={() => window.print()} className="btn-secondary btn-sm">Imprimir</button>
+            </div>
           </div>
+        </Modal>
+      )}
+      {cancelarAlvo && (
+        <Modal title="Confirmar cancelamento" onClose={() => setCancelarAlvo(null)} size="sm">
+          <div className="space-y-4">
+            <p className="text-sm text-gray-700">
+              Cancelar a venda <strong>{cancelarAlvo.numero || `#${cancelarAlvo.id}`}</strong> no valor de <strong>{formatCurrency(cancelarAlvo.total)}</strong>?
+            </p>
+            <p className="text-sm text-amber-700 bg-amber-50 border border-amber-200 rounded-lg p-3">
+              O estoque dos produtos será devolvido automaticamente e a conta a receber será cancelada.
+            </p>
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setCancelarAlvo(null)} className="btn-secondary">Voltar</button>
+              <button type="button" onClick={() => cancelarVenda(cancelarAlvo.id)} className="btn-danger">Confirmar cancelamento</button>
+            </div>
+          </div>
+        </Modal>
+      )}
+      {editando && (
+        <Modal title={`Editar ${editando.id ? `venda #${editando.id}` : 'venda'}`} onClose={() => setEditando(null)} size="xl">
+          <form onSubmit={salvarEdicao} className="space-y-4">
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+              <div>
+                <label className="label">Forma de pagamento</label>
+                <select className="input" value={editando.forma_pagamento} onChange={(e) => setEditando((prev) => ({ ...prev, forma_pagamento: e.target.value }))}>
+                  <option value="">Selecione...</option>
+                  {['Dinheiro', 'Cartão de Crédito', 'Cartão de Débito', 'PIX', 'Boleto', 'Cheque'].map((forma) => <option key={forma}>{forma}</option>)}
+                </select>
+              </div>
+              <div>
+                <label className="label">Desconto geral (R$)</label>
+                <input type="number" min="0" step="0.01" className="input" value={editando.desconto} onChange={(e) => setEditando((prev) => ({ ...prev, desconto: e.target.value }))} />
+              </div>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full">
+                <thead className="bg-gray-50">
+                  <tr>
+                    <th className="table-header">Produto</th>
+                    <th className="table-header">Quantidade</th>
+                    <th className="table-header">Desconto</th>
+                    <th className="table-header">Unitário</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y">
+                  {editando.itens.map((item, idx) => (
+                    <tr key={item.produto_id}>
+                      <td className="table-cell">{item.nome}</td>
+                      <td className="table-cell">
+                        <input type="number" min="1" step="1" className="input w-24" value={item.quantidade} onChange={(e) => setEditando((prev) => ({
+                          ...prev,
+                          itens: prev.itens.map((row, rowIndex) => rowIndex === idx ? { ...row, quantidade: e.target.value } : row),
+                        }))} />
+                      </td>
+                      <td className="table-cell">
+                        <input type="number" min="0" step="0.01" className="input w-28" value={item.desconto} onChange={(e) => setEditando((prev) => ({
+                          ...prev,
+                          itens: prev.itens.map((row, rowIndex) => rowIndex === idx ? { ...row, desconto: e.target.value } : row),
+                        }))} />
+                      </td>
+                      <td className="table-cell">{formatCurrency(item.preco_unitario)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <div>
+              <label className="label">Observações</label>
+              <textarea className="input" rows={3} value={editando.observacoes} onChange={(e) => setEditando((prev) => ({ ...prev, observacoes: e.target.value }))} />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setEditando(null)} className="btn-secondary">Cancelar</button>
+              <button type="submit" disabled={editLoading} className="btn-primary">{editLoading ? 'Salvando...' : 'Salvar alterações'}</button>
+            </div>
+          </form>
         </Modal>
       )}
     </div>

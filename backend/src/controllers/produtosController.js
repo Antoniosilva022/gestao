@@ -25,16 +25,41 @@ function normalizePeso(value) {
 async function listar(req, res) {
   try {
     const empresaId = req.empresaId;
-    const { search = '', ativo = 'true' } = req.query;
-    const { rows } = await pool.query(
-      `SELECT p.*, c.nome as categoria_nome, COALESCE(e.quantidade, 0) as estoque_atual
+    const { search = '', ativo = 'true', categoria_id = '', fornecedor = '', estoque = '', ordem = '' } = req.query;
+    const params = [empresaId, ativo === 'true'];
+    let query = `SELECT p.*, c.nome as categoria_nome, COALESCE(e.quantidade, 0) as estoque_atual
              , COALESCE(e.quantidade_minima, 0) as quantidade_minima
        FROM produtos p
        LEFT JOIN categorias c ON c.id = p.categoria_id AND c.empresa_id = p.empresa_id
        LEFT JOIN estoque e ON e.produto_id = p.id AND e.empresa_id = p.empresa_id
-       WHERE p.empresa_id = $1 AND p.ativo = $2 AND (p.nome ILIKE $3 OR p.codigo ILIKE $3)
-       ORDER BY p.nome`,
-      [empresaId, ativo === 'true', `%${search}%`]
+       WHERE p.empresa_id = $1 AND p.ativo = $2`;
+
+    if (search) {
+      params.push(`%${search}%`);
+      query += ` AND (p.nome ILIKE $${params.length} OR p.codigo ILIKE $${params.length} OR p.codigo_barras ILIKE $${params.length} OR p.marca ILIKE $${params.length})`;
+    }
+    if (categoria_id) {
+      params.push(categoria_id);
+      query += ` AND p.categoria_id = $${params.length}`;
+    }
+    if (fornecedor) {
+      params.push(`%${fornecedor}%`);
+      query += ` AND p.fornecedor ILIKE $${params.length}`;
+    }
+    if (estoque === 'baixo') query += ' AND COALESCE(e.quantidade, 0) <= COALESCE(e.quantidade_minima, 0)';
+    if (estoque === 'normal') query += ' AND COALESCE(e.quantidade, 0) > COALESCE(e.quantidade_minima, 0)';
+
+    const ordenacao = {
+      nome: 'p.nome ASC',
+      estoque: 'COALESCE(e.quantidade, 0) ASC',
+      preco: 'p.preco DESC',
+      margem: '(p.preco - COALESCE(p.custo, 0)) DESC',
+    };
+    query += ` ORDER BY ${ordenacao[ordem] || 'p.nome ASC'}`;
+
+    const { rows } = await pool.query(
+      query,
+      params
     );
     res.json(rows);
   } catch (err) {
@@ -81,7 +106,7 @@ async function buscarPorCodigo(req, res) {
 
 async function criar(req, res) {
   const empresaId = req.empresaId;
-  const { nome, descricao, preco, custo, unidade, categoria_id, codigo, estoque_atual, quantidade_minima, material, banho, tamanho, peso_gramas } = req.body;
+  const { nome, descricao, preco, custo, unidade, categoria_id, codigo, estoque_atual, quantidade_minima, material, banho, tamanho, peso_gramas, foto_url, marca, fornecedor, codigo_barras } = req.body;
   const categoriaId = normalizeCategoriaId(categoria_id);
   const codigoNormalizado = normalizeTexto(codigo);
   const estoqueInicial = normalizeEstoqueValue(estoque_atual);
@@ -90,9 +115,9 @@ async function criar(req, res) {
   try {
     await client.query('BEGIN');
     const { rows } = await client.query(
-      `INSERT INTO produtos (empresa_id, nome, descricao, preco, custo, unidade, categoria_id, codigo, material, banho, tamanho, peso_gramas)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING *`,
-      [empresaId, nome, descricao, preco, custo, unidade, categoriaId, codigoNormalizado, normalizeTexto(material), normalizeTexto(banho), normalizeTexto(tamanho), normalizePeso(peso_gramas)]
+      `INSERT INTO produtos (empresa_id, nome, descricao, preco, custo, unidade, categoria_id, codigo, material, banho, tamanho, peso_gramas, foto_url, marca, fornecedor, codigo_barras)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING *`,
+      [empresaId, nome, descricao, preco, custo, unidade, categoriaId, codigoNormalizado, normalizeTexto(material), normalizeTexto(banho), normalizeTexto(tamanho), normalizePeso(peso_gramas), normalizeTexto(foto_url), normalizeTexto(marca), normalizeTexto(fornecedor), normalizeTexto(codigo_barras)]
     );
     await client.query(
       'INSERT INTO estoque (empresa_id, produto_id, quantidade, quantidade_minima) VALUES ($1, $2, $3, $4)',
@@ -110,7 +135,7 @@ async function criar(req, res) {
 
 async function atualizar(req, res) {
   const empresaId = req.empresaId;
-  const { nome, descricao, preco, custo, unidade, categoria_id, codigo, ativo, estoque_atual, quantidade_minima, material, banho, tamanho, peso_gramas } = req.body;
+  const { nome, descricao, preco, custo, unidade, categoria_id, codigo, ativo, estoque_atual, quantidade_minima, material, banho, tamanho, peso_gramas, foto_url, marca, fornecedor, codigo_barras } = req.body;
   const categoriaId = normalizeCategoriaId(categoria_id);
   const codigoNormalizado = normalizeTexto(codigo);
   const estoqueAtual = normalizeEstoqueValue(estoque_atual);
@@ -120,9 +145,9 @@ async function atualizar(req, res) {
     await client.query('BEGIN');
     const { rows } = await client.query(
       `UPDATE produtos SET nome=$1, descricao=$2, preco=$3, custo=$4, unidade=$5, categoria_id=$6, codigo=$7, ativo=$8,
-              material=$9, banho=$10, tamanho=$11, peso_gramas=$12
-       WHERE id=$13 AND empresa_id = $14 RETURNING *`,
-      [nome, descricao, preco, custo, unidade, categoriaId, codigoNormalizado, ativo, normalizeTexto(material), normalizeTexto(banho), normalizeTexto(tamanho), normalizePeso(peso_gramas), req.params.id, empresaId]
+              material=$9, banho=$10, tamanho=$11, peso_gramas=$12, foto_url=$13, marca=$14, fornecedor=$15, codigo_barras=$16
+       WHERE id=$17 AND empresa_id = $18 RETURNING *`,
+      [nome, descricao, preco, custo, unidade, categoriaId, codigoNormalizado, ativo !== false, normalizeTexto(material), normalizeTexto(banho), normalizeTexto(tamanho), normalizePeso(peso_gramas), normalizeTexto(foto_url), normalizeTexto(marca), normalizeTexto(fornecedor), normalizeTexto(codigo_barras), req.params.id, empresaId]
     );
     if (!rows.length) {
       await client.query('ROLLBACK');

@@ -26,6 +26,7 @@ export default function NovaVenda() {
   const [itens, setItens] = useState([]);
   const [produtoBusca, setProdutoBusca] = useState('');
   const [produtoSel, setProdutoSel] = useState('');
+  const [buscaAberta, setBuscaAberta] = useState(false);
   const [qtde, setQtde] = useState(1);
   const [loading, setLoading] = useState(false);
   const [submitTentado, setSubmitTentado] = useState(false);
@@ -87,7 +88,31 @@ export default function NovaVenda() {
       setItens([...itens, novoItem]);
     }
     setProdutoSel('');
+    setProdutoBusca('');
+    setBuscaAberta(false);
     setQtde(1);
+  }
+
+  function selecionarProduto(p) {
+    setProdutoSel(String(p.id));
+    setProdutoBusca(p.nome);
+    setBuscaAberta(false);
+  }
+
+  function handleBuscaProduto(e) {
+    setProdutoBusca(e.target.value);
+    setProdutoSel('');
+    setBuscaAberta(true);
+  }
+
+  function handleTeclaBusca(e) {
+    if (e.key === 'Escape') {
+      setBuscaAberta(false);
+    }
+    if (e.key === 'Enter' && buscaAberta && produtosFiltrados.length > 0) {
+      e.preventDefault();
+      selecionarProduto(produtosFiltrados[0]);
+    }
   }
 
   function removeItem(idx) { setItens(itens.filter((_, i) => i !== idx)); }
@@ -250,35 +275,72 @@ export default function NovaVenda() {
           <h2 className="font-semibold text-gray-700">Itens</h2>
           {erroItens && <p className="text-xs text-red-600">Adicione pelo menos um item na venda.</p>}
           <div className="grid gap-3 md:grid-cols-3">
-            <div className="md:col-span-2">
+            <div className="relative md:col-span-2">
               <label className="label">Buscar produto</label>
               <input
                 className="input"
                 placeholder="Digite nome, código ou categoria..."
                 value={produtoBusca}
-                onChange={(e) => setProdutoBusca(e.target.value)}
+                onChange={handleBuscaProduto}
+                onFocus={() => setBuscaAberta(true)}
+                onKeyDown={handleTeclaBusca}
+                autoComplete="off"
+                role="combobox"
+                aria-expanded={buscaAberta}
+                aria-controls="lista-produtos"
               />
+              {buscaAberta && (
+                <div
+                  id="lista-produtos"
+                  role="listbox"
+                  className="absolute z-20 mt-1 max-h-64 w-full overflow-y-auto rounded-lg border border-gray-200 bg-white shadow-lg"
+                >
+                  {produtosFiltrados.length > 0 ? produtosFiltrados.map((p) => {
+                    const estoqueAtual = Number(p.estoque_atual || 0);
+                    const minimo = Number(p.quantidade_minima || 0);
+                    const alertaBaixo = estoqueAtual <= minimo;
+
+                    return (
+                      <button
+                        key={p.id}
+                        type="button"
+                        role="option"
+                        aria-selected={produtoSel === String(p.id)}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => selecionarProduto(p)}
+                        className={`flex w-full items-center justify-between gap-3 px-3 py-2 text-left text-sm hover:bg-blue-50 ${
+                          produtoSel === String(p.id) ? 'bg-blue-50' : ''
+                        }`}
+                      >
+                        <span className="min-w-0">
+                          <span className="block truncate font-medium text-gray-800">{p.nome}</span>
+                          {p.codigo && <span className="block text-xs text-gray-500">Código: {p.codigo}</span>}
+                        </span>
+                        <span className="whitespace-nowrap text-right">
+                          <span className="block font-semibold text-gray-700">{formatCurrency(p.preco)}</span>
+                          <span className={`block text-xs ${alertaBaixo ? 'text-amber-600' : 'text-gray-500'}`}>
+                            Estoque: {p.estoque_atual}
+                          </span>
+                        </span>
+                      </button>
+                    );
+                  }) : (
+                    <div className="px-3 py-3 text-sm text-gray-500">Nenhum produto encontrado.</div>
+                  )}
+                </div>
+              )}
             </div>
             <div className="flex items-end text-sm text-gray-500">
               {produtosFiltrados.length} produto(s) disponíveis
             </div>
           </div>
           <div className="flex gap-3">
-            <select className="input flex-1" value={produtoSel} onChange={(e) => setProdutoSel(e.target.value)}>
-              <option value="">Selecione um produto...</option>
-              {produtosFiltrados.map((p) => {
-                const estoqueAtual = Number(p.estoque_atual || 0);
-                const minimo = Number(p.quantidade_minima || 0);
-                const alertaBaixo = estoqueAtual <= minimo;
-
-                return (
-                  <option key={p.id} value={p.id}>
-                    {p.nome} — {formatCurrency(p.preco)} — Estoque: {p.estoque_atual}{alertaBaixo ? ' (baixo)' : ''}
-                  </option>
-                );
-              })}
-            </select>
-            <input type="number" min="0.01" step="0.01" className="input w-24" value={qtde} onChange={(e) => setQtde(e.target.value)} placeholder="Qtde" />
+            <div className="input flex-1 flex items-center bg-gray-50 text-gray-700" aria-live="polite">
+              {produtoSel
+                ? produtos.find((p) => String(p.id) === produtoSel)?.nome || 'Produto selecionado'
+                : 'Nenhum produto selecionado'}
+            </div>
+            <input type="number" min="1" step="1" className="input w-24" value={qtde} onChange={(e) => setQtde(e.target.value)} placeholder="Qtde" />
             <button type="button" onClick={addItem} className="btn-primary whitespace-nowrap">+ Adicionar</button>
           </div>
 
@@ -303,8 +365,8 @@ export default function NovaVenda() {
                     <td className="table-cell">
                       <input
                         type="number"
-                        min="0.01"
-                        step="0.01"
+                        min="1"
+                        step="1"
                         max={item.estoque_atual}
                         className="input w-24"
                         value={item.quantidade}
