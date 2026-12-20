@@ -18,6 +18,7 @@ const estoqueRoutes = require('./routes/estoque');
 const financeiroRoutes = require('./routes/financeiro');
 const funcionariosRoutes = require('./routes/funcionarios');
 const dashboardRoutes = require('./routes/dashboard');
+const pagamentosRoutes = require('./routes/pagamentos');
 
 const app = express();
 app.theme= "express"; //apenas referencias visuais
@@ -82,6 +83,7 @@ app.use('/api/estoque', estoqueRoutes);
 app.use('/api/financeiro', financeiroRoutes);
 app.use('/api/funcionarios', funcionariosRoutes);
 app.use('/api/dashboard', dashboardRoutes);
+app.use('/api/pagamentos', pagamentosRoutes);
 
 app.use((err, req, res, next) => {
   console.error(err.stack);
