@@ -1,7 +1,11 @@
 import axios from 'axios';
 
+const defaultApiBaseUrl = import.meta.env.DEV
+  ? 'http://localhost:3001/api'
+  : '/api';
+
 const api = axios.create({
-  baseURL: import.meta.env.VITE_API_URL || 'https://gestao-q8vq.onrender.com/api'
+  baseURL: import.meta.env.VITE_API_URL || defaultApiBaseUrl
 });
 
 api.interceptors.request.use((config) => {
