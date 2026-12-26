@@ -30,3 +30,4 @@ Thumbs.db
 *.pid.lock
 node_modules
 .tsupgrader/
+backend/backups/

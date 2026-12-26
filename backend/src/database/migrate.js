@@ -135,6 +135,7 @@ CREATE TABLE IF NOT EXISTS vendas (
 
 ALTER TABLE vendas ADD COLUMN IF NOT EXISTS numero VARCHAR(30);
 ALTER TABLE vendas ADD COLUMN IF NOT EXISTS atualizado_em TIMESTAMP DEFAULT NOW();
+ALTER TABLE vendas ADD COLUMN IF NOT EXISTS idempotency_key VARCHAR(100);
 
 DO $$
 DECLARE venda_row RECORD;
@@ -200,6 +201,7 @@ ALTER TABLE contas ADD COLUMN IF NOT EXISTS valor_pago NUMERIC(10,2) DEFAULT 0;
 ALTER TABLE contas ADD COLUMN IF NOT EXISTS forma_pagamento VARCHAR(30);
 ALTER TABLE contas ADD COLUMN IF NOT EXISTS recorrente BOOLEAN DEFAULT false;
 ALTER TABLE contas ADD COLUMN IF NOT EXISTS intervalo_dias INTEGER;
+ALTER TABLE contas ADD COLUMN IF NOT EXISTS recorrencia_tipo VARCHAR(15) DEFAULT 'dias';
 ALTER TABLE contas ADD COLUMN IF NOT EXISTS conta_origem_id INTEGER REFERENCES contas(id);
 
 -- Pilar 1: multiempresa (tenant)
@@ -328,12 +330,96 @@ BEGIN
   END IF;
 END $$;
 
+CREATE TABLE IF NOT EXISTS itens_venda_historico (
+  id BIGSERIAL PRIMARY KEY,
+  empresa_id INTEGER NOT NULL REFERENCES empresas(id),
+  venda_id INTEGER NOT NULL REFERENCES vendas(id),
+  produto_id INTEGER NOT NULL REFERENCES produtos(id),
+  quantidade NUMERIC(10,3) NOT NULL,
+  preco_unitario NUMERIC(10,2) NOT NULL,
+  desconto NUMERIC(10,2) DEFAULT 0,
+  total NUMERIC(10,2) NOT NULL,
+  usuario_id INTEGER REFERENCES usuarios(id),
+  acao VARCHAR(30) NOT NULL,
+  alterado_em TIMESTAMP NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_itens_venda_historico_empresa_venda
+  ON itens_venda_historico (empresa_id, venda_id, alterado_em DESC);
+
 -- Pilar 2: unicidade por empresa
 ALTER TABLE usuarios DROP CONSTRAINT IF EXISTS usuarios_email_key;
 ALTER TABLE produtos DROP CONSTRAINT IF EXISTS produtos_codigo_key;
 
 CREATE UNIQUE INDEX IF NOT EXISTS ux_usuarios_empresa_email ON usuarios (empresa_id, email);
 CREATE UNIQUE INDEX IF NOT EXISTS ux_produtos_empresa_codigo ON produtos (empresa_id, codigo) WHERE codigo IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS ux_vendas_empresa_idempotency
+  ON vendas (empresa_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS pagamentos_contas (
+  id BIGSERIAL PRIMARY KEY,
+  empresa_id INTEGER NOT NULL REFERENCES empresas(id),
+  conta_id INTEGER NOT NULL REFERENCES contas(id),
+  usuario_id INTEGER REFERENCES usuarios(id),
+  valor NUMERIC(10,2) NOT NULL CHECK (valor <> 0),
+  data_pagamento DATE NOT NULL,
+  forma_pagamento VARCHAR(30),
+  observacoes TEXT,
+  idempotency_key VARCHAR(100),
+  reverte_pagamento_id BIGINT REFERENCES pagamentos_contas(id),
+  criado_em TIMESTAMP NOT NULL DEFAULT NOW()
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS ux_pagamentos_empresa_idempotency
+  ON pagamentos_contas (empresa_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS ux_pagamentos_reversao
+  ON pagamentos_contas (reverte_pagamento_id) WHERE reverte_pagamento_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_pagamentos_empresa_conta_data
+  ON pagamentos_contas (empresa_id, conta_id, data_pagamento DESC);
+
+CREATE TABLE IF NOT EXISTS pagamentos_online (
+  id BIGSERIAL PRIMARY KEY,
+  empresa_id INTEGER NOT NULL REFERENCES empresas(id),
+  venda_id INTEGER NOT NULL REFERENCES vendas(id),
+  conta_id INTEGER NOT NULL REFERENCES contas(id),
+  provider VARCHAR(30) NOT NULL,
+  external_reference VARCHAR(150) NOT NULL UNIQUE,
+  preference_id VARCHAR(100),
+  payment_id VARCHAR(100),
+  status VARCHAR(40) NOT NULL,
+  valor NUMERIC(10,2) NOT NULL CHECK (valor > 0),
+  checkout_url TEXT,
+  expira_em TIMESTAMPTZ NOT NULL,
+  observacoes TEXT,
+  criado_em TIMESTAMP NOT NULL DEFAULT NOW(),
+  atualizado_em TIMESTAMP NOT NULL DEFAULT NOW()
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS ux_pagamentos_online_provider_payment
+  ON pagamentos_online (provider, payment_id) WHERE payment_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_pagamentos_online_empresa_venda
+  ON pagamentos_online (empresa_id, venda_id, criado_em DESC);
+
+CREATE OR REPLACE FUNCTION impedir_alteracao_pagamento_conta()
+RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  RAISE EXCEPTION 'Lançamentos financeiros são imutáveis; registre um estorno';
+END;
+$$;
+DROP TRIGGER IF EXISTS trg_pagamentos_contas_imutaveis ON pagamentos_contas;
+CREATE TRIGGER trg_pagamentos_contas_imutaveis
+  BEFORE UPDATE OR DELETE ON pagamentos_contas
+  FOR EACH ROW EXECUTE FUNCTION impedir_alteracao_pagamento_conta();
+
+INSERT INTO pagamentos_contas (empresa_id, conta_id, valor, data_pagamento, forma_pagamento, observacoes)
+SELECT c.empresa_id, c.id, c.valor_pago,
+       COALESCE(c.pagamento::date, CURRENT_DATE),
+       c.forma_pagamento, 'Saldo pago anterior à implantação do histórico'
+FROM contas c
+WHERE COALESCE(c.valor_pago, 0) > 0
+  AND NOT EXISTS (
+    SELECT 1 FROM pagamentos_contas p
+    WHERE p.empresa_id = c.empresa_id AND p.conta_id = c.id
+  );
 
 -- Pilar 3: índices de performance
 CREATE INDEX IF NOT EXISTS idx_clientes_empresa_id ON clientes (empresa_id);

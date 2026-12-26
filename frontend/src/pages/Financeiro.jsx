@@ -1,15 +1,18 @@
-import { useEffect, useMemo, useState } from 'react';
+import { Fragment, useEffect, useMemo, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import api from '../services/api';
 import toast from 'react-hot-toast';
 import Modal from '../components/Modal';
 import { formatCurrency, formatDate } from '../utils/format';
+import { useAuth } from '../context/AuthContext';
 import * as XLSX from 'xlsx';
 
-const EMPTY = { tipo: 'pagar', descricao: '', valor: '', vencimento: '', categoria: '', observacoes: '', recorrente: false, parcelas: 1, intervalo_dias: 30 };
+const EMPTY = { tipo: 'pagar', descricao: '', valor: '', vencimento: '', categoria: '', observacoes: '', recorrente: false, parcelas: 1, intervalo_dias: 30, recorrencia_tipo: 'dias' };
 const STATUS_BADGE = { pendente: 'badge-yellow', pago: 'badge-green', cancelado: 'badge-gray', vencido: 'badge-red' };
 
 export default function Financeiro() {
+  const { usuario } = useAuth();
+  const podeGerenciar = ['admin', 'gerente'].includes(usuario?.perfil);
   const [searchParams, setSearchParams] = useSearchParams();
   const [contas, setContas] = useState([]);
   const [resumo, setResumo] = useState(null);
@@ -29,9 +32,12 @@ export default function Financeiro() {
   const [editando, setEditando] = useState(null);
   const [reagendar, setReagendar] = useState(null);
   const [fluxo, setFluxo] = useState([]);
+  const [relatorio, setRelatorio] = useState({ previsto: [], realizado: [] });
+  const [erroCarregamento, setErroCarregamento] = useState('');
+  const [historicoAberto, setHistoricoAberto] = useState(null);
   const porPagina = 12;
 
-  function load() {
+  async function load() {
     const params = new URLSearchParams();
     if (tipo) params.append('tipo', tipo);
     if (status) params.append('status', status);
@@ -40,9 +46,24 @@ export default function Financeiro() {
     if (busca) params.append('busca', busca);
     if (vencimento) params.append('vencimento', vencimento);
     if (ordem) params.append('ordem', ordem);
-    api.get(`/financeiro?${params}`).then((r) => setContas(r.data));
-    api.get('/financeiro/resumo').then((r) => setResumo(r.data));
-    api.get('/financeiro/fluxo').then((r) => setFluxo(r.data));
+    const query = params.toString();
+    try {
+      const [contasResult, resumoResult, fluxoResult, relatorioResult] = await Promise.all([
+        api.get(`/financeiro${query ? `?${query}` : ''}`),
+        api.get('/financeiro/resumo'),
+        api.get(`/financeiro/fluxo${dataInicio || dataFim ? `?${new URLSearchParams({ ...(dataInicio ? { data_inicio: dataInicio } : {}), ...(dataFim ? { data_fim: dataFim } : {}) })}` : ''}`),
+        api.get(`/financeiro/relatorio${dataInicio || dataFim ? `?${new URLSearchParams({ ...(dataInicio ? { data_inicio: dataInicio } : {}), ...(dataFim ? { data_fim: dataFim } : {}) })}` : ''}`),
+      ]);
+      setContas(contasResult.data);
+      setResumo(resumoResult.data);
+      setFluxo(fluxoResult.data);
+      setRelatorio(relatorioResult.data);
+      setErroCarregamento('');
+    } catch (err) {
+      const message = err.response?.data?.error || 'Não foi possível carregar os dados financeiros';
+      setErroCarregamento(message);
+      toast.error(message);
+    }
   }
 
   useEffect(() => { load(); }, [tipo, status, dataInicio, dataFim, busca, vencimento, ordem]);
@@ -69,6 +90,18 @@ export default function Financeiro() {
 
   const totalPaginas = Math.max(1, Math.ceil(contas.length / porPagina));
   const contasPaginadas = contas.slice((pagina - 1) * porPagina, pagina * porPagina);
+  const linhasRelatorio = useMemo(() => {
+    const mapa = new Map();
+    for (const [campo, registros] of [['previsto', relatorio.previsto], ['realizado', relatorio.realizado]]) {
+      for (const registro of registros) {
+        const chave = `${registro.mes}-${registro.tipo}`;
+        const linha = mapa.get(chave) || { mes: registro.mes, tipo: registro.tipo, previsto: 0, realizado: 0 };
+        linha[campo] = Number(registro.valor || 0);
+        mapa.set(chave, linha);
+      }
+    }
+    return [...mapa.values()].sort((a, b) => a.mes.localeCompare(b.mes) || a.tipo.localeCompare(b.tipo));
+  }, [relatorio]);
 
   async function handleSalvar(e) {
     e.preventDefault();
@@ -86,7 +119,11 @@ export default function Financeiro() {
   }
 
   function pagar(conta) {
-    setContaPagamento({ ...conta, valorPagamento: Number(conta.valor) - Number(conta.valor_pago || 0) });
+    setContaPagamento({
+      ...conta,
+      valorPagamento: Number(conta.valor) - Number(conta.valor_pago || 0),
+      idempotencyKey: crypto.randomUUID(),
+    });
   }
 
   async function confirmarPagamento(e) {
@@ -107,7 +144,7 @@ export default function Financeiro() {
         valor: contaPagamento.valorPagamento,
         forma_pagamento: contaPagamento.forma_pagamento,
         data_pagamento: contaPagamento.data_pagamento,
-      });
+      }, { headers: { 'Idempotency-Key': contaPagamento.idempotencyKey } });
       toast.success('Pagamento registrado!');
       setContaPagamento(null);
       load();
@@ -156,10 +193,10 @@ export default function Financeiro() {
     }
   }
 
-  async function estornar(id) {
-    if (!confirm('Estornar esta conta paga?')) return;
+  async function estornar(id, pagamentoId) {
+    if (!confirm('Estornar este lançamento de pagamento?')) return;
     try {
-      await api.patch(`/financeiro/${id}/estornar`);
+      await api.patch(`/financeiro/${id}/pagamentos/${pagamentoId}/estornar`);
       toast.success('Pagamento estornado!');
       load();
     } catch (err) {
@@ -187,17 +224,37 @@ export default function Financeiro() {
     XLSX.writeFile(pasta, `financeiro-${new Date().toISOString().slice(0, 10)}.xlsx`);
   }
 
+  function exportarRelatorio() {
+    const planilha = XLSX.utils.json_to_sheet(linhasRelatorio.map((linha) => ({
+      Mês: linha.mes,
+      Tipo: linha.tipo === 'receber' ? 'A receber' : 'A pagar',
+      Previsto: linha.previsto,
+      Realizado: linha.realizado,
+      Diferença: linha.realizado - linha.previsto,
+    })));
+    const pasta = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(pasta, planilha, 'Previsto x realizado');
+    XLSX.writeFile(pasta, `relatorio-financeiro-${new Date().toISOString().slice(0, 10)}.xlsx`);
+  }
+
   const f = (field) => ({ value: form[field] || '', onChange: (e) => setForm((p) => ({ ...p, [field]: e.target.value })) });
 
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-2xl font-bold text-gray-800">Financeiro</h1>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
           <button onClick={exportarExcel} className="btn-secondary">Exportar Excel</button>
           <button onClick={() => { setForm(EMPTY); setModal(true); }} className="btn-primary">+ Nova Conta</button>
         </div>
       </div>
+
+      {erroCarregamento && (
+        <div role="alert" className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-800">
+          {erroCarregamento}
+          <button type="button" onClick={load} className="ml-3 font-semibold underline">Tentar novamente</button>
+        </div>
+      )}
 
       {resumo && (
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
@@ -219,7 +276,7 @@ export default function Financeiro() {
           </div>
           <div className="card border border-red-100 bg-red-50">
             <p className="text-xs text-red-600 font-medium">Vencidas</p>
-            <p className="text-xl font-bold text-red-700 mt-1">{formatCurrency(resumo.receber_vencido + resumo.pagar_vencido)}</p>
+            <p className="text-xl font-bold text-red-700 mt-1">{formatCurrency(Number(resumo.receber_vencido || 0) + Number(resumo.pagar_vencido || 0))}</p>
           </div>
           <div className="card border border-amber-100 bg-amber-50">
             <p className="text-xs text-amber-600 font-medium">Vencem hoje</p>
@@ -239,14 +296,44 @@ export default function Financeiro() {
             {fluxo.slice(-8).map((item) => (
               <div key={`${item.data}-${item.tipo}`} className="flex items-center justify-between rounded-lg bg-gray-50 px-4 py-3 text-sm">
                 <span className="text-gray-500">{formatDate(item.data)}</span>
-                <span className={item.tipo === 'receber' ? 'font-semibold text-green-600' : 'font-semibold text-red-600'}>
-                  {item.tipo === 'receber' ? '+' : '-'} {formatCurrency(item.valor)}
+                <span className={Number(item.valor) * (item.tipo === 'receber' ? 1 : -1) >= 0 ? 'font-semibold text-green-600' : 'font-semibold text-red-600'}>
+                  {Number(item.valor) * (item.tipo === 'receber' ? 1 : -1) >= 0 ? '+' : '-'} {formatCurrency(Math.abs(Number(item.valor)))}
+                  {Number(item.estornos) > 0 && <span className="ml-2 text-xs text-gray-500">({item.estornos} estorno(s))</span>}
                 </span>
               </div>
             ))}
           </div>
         </div>
       )}
+
+      <div className="card">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="font-semibold text-gray-700">Previsto x realizado</h2>
+            <p className="text-xs text-gray-500">Previsto usa vencimentos em aberto; realizado considera cada pagamento e estorno pela data lançada.</p>
+          </div>
+          <button type="button" onClick={exportarRelatorio} disabled={!linhasRelatorio.length} className="btn-secondary btn-sm">Exportar relatório</button>
+        </div>
+        <div className="mt-4 overflow-x-auto">
+          <table className="w-full min-w-[560px] text-sm">
+            <thead className="bg-gray-50">
+              <tr><th className="table-header">Mês</th><th className="table-header">Tipo</th><th className="table-header">Previsto</th><th className="table-header">Realizado</th><th className="table-header">Diferença</th></tr>
+            </thead>
+            <tbody className="divide-y divide-gray-100">
+              {linhasRelatorio.map((linha) => (
+                <tr key={`${linha.mes}-${linha.tipo}`}>
+                  <td className="table-cell">{linha.mes}</td>
+                  <td className="table-cell">{linha.tipo === 'receber' ? 'A receber' : 'A pagar'}</td>
+                  <td className="table-cell">{formatCurrency(linha.previsto)}</td>
+                  <td className="table-cell">{formatCurrency(linha.realizado)}</td>
+                  <td className="table-cell">{formatCurrency(linha.realizado - linha.previsto)}</td>
+                </tr>
+              ))}
+              {!linhasRelatorio.length && <tr><td colSpan={5} className="table-cell text-center text-gray-400 py-6">Sem dados para o período</td></tr>}
+            </tbody>
+          </table>
+        </div>
+      </div>
 
       <div className="card">
         <div className="flex flex-wrap gap-3 mb-4 items-end">
@@ -279,7 +366,7 @@ export default function Financeiro() {
             <label className="text-xs font-medium text-gray-500">Data final</label>
             <input className="input w-40" type="date" value={dataFim} onChange={(e) => setDataFim(e.target.value)} />
           </div>
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
             {['', 'pagar', 'receber'].map((t) => (
               <button key={t} onClick={() => setTipo(t)} className={`btn btn-sm ${tipo === t ? 'btn-primary' : 'btn-secondary'}`}>
                 {t === '' ? 'Todos' : t === 'pagar' ? 'A Pagar' : 'A Receber'}
@@ -320,7 +407,7 @@ export default function Financeiro() {
           </div>
         </div>
         <div className="overflow-x-auto">
-          <table className="w-full">
+          <table className="w-full min-w-[760px]">
             <thead className="bg-gray-50">
               <tr>
                 <th className="table-header">Tipo</th>
@@ -334,7 +421,8 @@ export default function Financeiro() {
             </thead>
             <tbody className="divide-y divide-gray-100">
               {contasPaginadas.map((c) => (
-                <tr key={c.id} className="hover:bg-gray-50">
+                <Fragment key={c.id}>
+                <tr className="hover:bg-gray-50">
                   <td className="table-cell"><span className={`badge ${c.tipo === 'receber' ? 'badge-green' : 'badge-red'}`}>{c.tipo}</span></td>
                   <td className="table-cell font-medium">{c.descricao}</td>
                   <td className="table-cell">
@@ -353,16 +441,18 @@ export default function Financeiro() {
                           {actionLoadingId === c.id ? 'Processando...' : 'Pagar'}
                         </button>
                       )}
-                      {c.status === 'pago' && (
-                        <button onClick={() => estornar(c.id)} className="btn-secondary btn-sm">Estornar</button>
+                      {!!c.pagamentos?.length && (
+                        <button onClick={() => setHistoricoAberto(historicoAberto === c.id ? null : c.id)} className="btn-secondary btn-sm">
+                          Histórico ({c.pagamentos.length})
+                        </button>
                       )}
-                      {c.status !== 'pago' && c.status !== 'cancelado' && (
+                      {podeGerenciar && c.status !== 'pago' && c.status !== 'cancelado' && Number(c.valor_pago || 0) === 0 && (
                         <>
                           <button onClick={() => setEditando({ ...c })} className="btn-secondary btn-sm">Editar</button>
                           <button onClick={() => setReagendar({ id: c.id, vencimento: c.vencimento?.slice(0, 10) || '' })} className="btn-secondary btn-sm">Reagendar</button>
                         </>
                       )}
-                      {c.status !== 'cancelado' && (
+                      {podeGerenciar && c.status !== 'cancelado' && (
                         <button onClick={() => cancelar(c.id)} disabled={actionLoadingId === c.id} className="btn-secondary btn-sm">
                           {actionLoadingId === c.id ? 'Processando...' : 'Cancelar'}
                         </button>
@@ -370,13 +460,35 @@ export default function Financeiro() {
                     </div>
                   </td>
                 </tr>
+                {historicoAberto === c.id && (
+                  <tr>
+                    <td colSpan={7} className="bg-gray-50 p-3">
+                      <div className="space-y-2">
+                        {c.pagamentos.map((pagamento) => {
+                          const jaEstornado = c.pagamentos.some((evento) => String(evento.reverte_pagamento_id) === String(pagamento.id));
+                          const ativo = Number(pagamento.valor) > 0 && !jaEstornado;
+                          return (
+                            <div key={pagamento.id} className="flex flex-wrap items-center justify-between gap-2 rounded border bg-white p-2 text-sm">
+                              <span>{formatDate(pagamento.data_pagamento)} · {pagamento.forma_pagamento || 'Forma não informada'} · {pagamento.observacoes || (Number(pagamento.valor) < 0 ? 'Estorno' : 'Pagamento')}</span>
+                              <span className={Number(pagamento.valor) < 0 ? 'font-semibold text-red-600' : 'font-semibold text-green-700'}>{formatCurrency(pagamento.valor)}</span>
+                              {podeGerenciar && ativo && (
+                                <button type="button" onClick={() => estornar(c.id, pagamento.id)} className="btn-danger btn-sm">Estornar lançamento</button>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </td>
+                  </tr>
+                )}
+                </Fragment>
               ))}
               {!contas.length && <tr><td colSpan={7} className="table-cell text-center text-gray-400 py-8">Nenhuma conta encontrada</td></tr>}
             </tbody>
           </table>
         </div>
         {contas.length > porPagina && (
-          <div className="mt-4 flex items-center justify-between">
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
             <p className="text-sm text-gray-500">Página {pagina} de {totalPaginas}</p>
             <div className="flex gap-2">
               <button disabled={pagina <= 1} onClick={() => setPagina((p) => p - 1)} className="btn-secondary btn-sm">Anterior</button>
@@ -426,9 +538,18 @@ export default function Financeiro() {
                     <input className="input" type="number" min="1" max="60" value={form.parcelas} onChange={(e) => setForm((prev) => ({ ...prev, parcelas: e.target.value }))} />
                   </div>
                   <div>
-                    <label className="label">Intervalo em dias</label>
-                    <input className="input" type="number" min="1" max="365" value={form.intervalo_dias} onChange={(e) => setForm((prev) => ({ ...prev, intervalo_dias: e.target.value }))} />
+                    <label className="label">Frequência</label>
+                    <select className="input" value={form.recorrencia_tipo} onChange={(e) => setForm((prev) => ({ ...prev, recorrencia_tipo: e.target.value }))}>
+                      <option value="meses">Mensal (mês-calendário)</option>
+                      <option value="dias">Intervalo em dias</option>
+                    </select>
                   </div>
+                  {form.recorrencia_tipo === 'dias' && (
+                    <div>
+                      <label className="label">Intervalo em dias</label>
+                      <input className="input" type="number" min="1" max="365" value={form.intervalo_dias} onChange={(e) => setForm((prev) => ({ ...prev, intervalo_dias: e.target.value }))} />
+                    </div>
+                  )}
                 </>
               )}
               <div className="col-span-2">

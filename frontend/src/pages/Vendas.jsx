@@ -4,9 +4,22 @@ import api from '../services/api';
 import toast from 'react-hot-toast';
 import Modal from '../components/Modal';
 import { formatCurrency, formatDate } from '../utils/format';
+import { useAuth } from '../context/AuthContext';
 import * as XLSX from 'xlsx';
 
 const STATUS_BADGE = { aberta: 'badge-blue', fechada: 'badge-green', cancelada: 'badge-red' };
+const MERCADO_PAGO_STATUS = {
+  creating: 'Preparando checkout',
+  pending: 'Aguardando pagamento',
+  approved: 'Pago pelo Mercado Pago',
+  approved_review: 'Pagamento aprovado — revisar',
+  rejected: 'Pagamento recusado',
+  cancelled: 'Checkout cancelado',
+  expired: 'Checkout expirado',
+  refunded: 'Pagamento estornado',
+  charged_back: 'Pagamento contestado',
+  failed: 'Falha ao criar checkout',
+};
 
 function formatDateTime(value) {
   if (!value) return '-';
@@ -18,6 +31,10 @@ function toNumber(value) {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
+function quantityUnits(value) {
+  return Math.round(toNumber(value) * 1000);
+}
+
 function buildAuditSummary(venda) {
   const itens = venda?.itens || [];
   const movimentacoes = venda?.movimentacoes || [];
@@ -26,17 +43,17 @@ function buildAuditSummary(venda) {
 
   for (const item of itens) {
     const key = String(item.produto_id);
-    itemMap.set(key, (itemMap.get(key) || 0) + toNumber(item.quantidade));
+    itemMap.set(key, (itemMap.get(key) || 0) + quantityUnits(item.quantidade));
   }
 
   for (const mov of movimentacoes) {
     const key = String(mov.produto_id);
     const current = movMap.get(key) || { saida: 0, entrada: 0, produto_nome: mov.produto_nome || `Produto ${mov.produto_id}` };
     if (mov.tipo === 'saida') {
-      current.saida += toNumber(mov.quantidade);
+      current.saida += quantityUnits(mov.quantidade);
     }
     if (mov.tipo === 'entrada') {
-      current.entrada += toNumber(mov.quantidade);
+      current.entrada += quantityUnits(mov.quantidade);
     }
     movMap.set(key, current);
   }
@@ -47,17 +64,10 @@ function buildAuditSummary(venda) {
   for (const key of allKeys) {
     const itemQtde = itemMap.get(key) || 0;
     const mov = movMap.get(key) || { saida: 0, entrada: 0, produto_nome: `Produto ${key}` };
-
-    if (mov.saida !== itemQtde) {
-      inconsistencias.push(`${mov.produto_nome}: saída ${mov.saida} difere da quantidade vendida ${itemQtde}.`);
-    }
-
-    if (venda?.status === 'cancelada' && mov.entrada < itemQtde) {
-      inconsistencias.push(`${mov.produto_nome}: devolução incompleta (${mov.entrada}/${itemQtde}).`);
-    }
-
-    if (venda?.status !== 'cancelada' && mov.entrada > 0) {
-      inconsistencias.push(`${mov.produto_nome}: entrada registrada em venda não cancelada.`);
+    const esperado = venda?.status === 'cancelada' ? 0 : itemQtde;
+    const saldoMovimentado = mov.saida - mov.entrada;
+    if (saldoMovimentado !== esperado) {
+      inconsistencias.push(`${mov.produto_nome}: saldo das movimentações (${(saldoMovimentado / 1000).toFixed(3)}) difere do esperado (${(esperado / 1000).toFixed(3)}).`);
     }
   }
 
@@ -68,6 +78,8 @@ function buildAuditSummary(venda) {
 }
 
 export default function Vendas() {
+  const { usuario } = useAuth();
+  const podeGerenciar = ['admin', 'gerente'].includes(usuario?.perfil);
   const [searchParams, setSearchParams] = useSearchParams();
   const [vendas, setVendas] = useState([]);
   const [status, setStatus] = useState(searchParams.get('status') || '');
@@ -83,6 +95,7 @@ export default function Vendas() {
   const [cancelarAlvo, setCancelarAlvo] = useState(null);
   const [editando, setEditando] = useState(null);
   const [editLoading, setEditLoading] = useState(false);
+  const [checkoutLoadingId, setCheckoutLoadingId] = useState(null);
   const porPagina = 10;
 
   function load() {
@@ -109,6 +122,33 @@ export default function Vendas() {
     if (somenteInconsistencias) params.set('somente_inconsistencias', 'true');
     setSearchParams(params, { replace: true });
   }, [status, dataInicio, dataFim, somenteInconsistencias, setSearchParams]);
+
+  useEffect(() => {
+    const checkout = searchParams.get('checkout');
+    if (!checkout) return;
+    if (checkout === 'success') {
+      toast.success('Retorno recebido. A confirmação do pagamento será atualizada pelo Mercado Pago.');
+    } else if (checkout === 'pending') {
+      toast('Pagamento aguardando confirmação do Mercado Pago.');
+    } else {
+      toast.error('Pagamento não concluído. Você pode tentar novamente pela venda.');
+    }
+    const params = new URLSearchParams(searchParams);
+    params.delete('checkout');
+    setSearchParams(params, { replace: true });
+  }, [searchParams, setSearchParams]);
+
+  async function iniciarCheckout(id) {
+    setCheckoutLoadingId(id);
+    try {
+      const { data } = await api.post(`/mercado-pago/vendas/${id}/checkout`);
+      window.location.assign(data.checkout_url);
+    } catch (err) {
+      toast.error(err.response?.data?.error || 'Não foi possível iniciar o checkout do Mercado Pago');
+    } finally {
+      setCheckoutLoadingId(null);
+    }
+  }
 
   async function fecharVenda(id) {
     try {
@@ -213,9 +253,9 @@ export default function Vendas() {
 
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-2xl font-bold text-gray-800">Vendas</h1>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
           <button type="button" onClick={exportarExcel} disabled={!vendas.length} className="btn-secondary">Exportar Excel</button>
           <button type="button" onClick={() => window.print()} className="btn-secondary">Imprimir</button>
           <Link to="/vendas/nova" className="btn-primary">+ Nova Venda</Link>
@@ -284,7 +324,7 @@ export default function Vendas() {
           </button>
         </div>
         <div className="overflow-x-auto">
-          <table className="w-full">
+          <table className="w-full min-w-[850px]">
             <thead className="bg-gray-50">
               <tr>
                 <th className="table-header">#</th>
@@ -307,21 +347,38 @@ export default function Vendas() {
                   <td className="table-cell">
                     <div className="flex items-center gap-2">
                       <span className={`badge ${STATUS_BADGE[v.status]}`}>{v.status}</span>
+                      {v.status_pagamento_online && (
+                        <span className={`badge ${v.status_pagamento_online === 'approved' ? 'badge-green' : v.status_pagamento_online === 'approved_review' || v.status_pagamento_online === 'charged_back' ? 'badge-red' : 'badge-yellow'}`}>
+                          {MERCADO_PAGO_STATUS[v.status_pagamento_online] || 'Status Mercado Pago'}
+                        </span>
+                      )}
                       {v.tem_inconsistencia && <span className="badge badge-red">inconsistente</span>}
                     </div>
                   </td>
                   <td className="table-cell">
-                    <div className="flex gap-2">
+                    <div className="flex flex-wrap gap-2">
                       <button onClick={() => verDetalhes(v.id)} className="btn-secondary btn-sm">
                         {loadingDetalhe && detalheVenda?.id === v.id ? 'Carregando...' : 'Detalhes'}
                       </button>
-                      {v.status === 'aberta' && (
+                      {v.status === 'aberta' && v.forma_pagamento === 'Mercado Pago' && !['approved', 'approved_review'].includes(v.status_pagamento_online) && (
+                        <button
+                          onClick={() => iniciarCheckout(v.id)}
+                          disabled={checkoutLoadingId === v.id}
+                          className="btn-primary btn-sm"
+                        >
+                          {checkoutLoadingId === v.id ? 'Abrindo...' : v.status_pagamento_online === 'pending' ? 'Abrir pagamento' : 'Gerar pagamento'}
+                        </button>
+                      )}
+                      {v.status_pagamento_online === 'approved_review' && (
+                        <span className="badge badge-yellow">Pagamento aprovado — revisar financeiro</span>
+                      )}
+                      {v.status === 'aberta' && !['creating', 'pending'].includes(v.status_pagamento_online) && (
                         <button onClick={() => fecharVenda(v.id)} className="btn-success btn-sm">Fechar</button>
                       )}
-                      {v.status === 'aberta' && (
+                      {podeGerenciar && v.status === 'aberta' && !['creating', 'pending'].includes(v.status_pagamento_online) && (
                         <button onClick={() => editarVenda(v.id)} className="btn-secondary btn-sm">Editar</button>
                       )}
-                      {v.status !== 'cancelada' && (
+                      {podeGerenciar && v.status !== 'cancelada' && !['creating', 'pending'].includes(v.status_pagamento_online) && (
                         <button onClick={() => setCancelarAlvo(v)} className="btn-danger btn-sm">Cancelar</button>
                       )}
                     </div>
@@ -381,6 +438,12 @@ export default function Vendas() {
                 <span className="text-gray-500">Status:</span>{' '}
                 <span className={`badge ${STATUS_BADGE[detalheVenda.status]}`}>{detalheVenda.status}</span>
               </div>
+              {detalheVenda.status_pagamento_online && (
+                <div>
+                  <span className="text-gray-500">Mercado Pago:</span>{' '}
+                  <span>{MERCADO_PAGO_STATUS[detalheVenda.status_pagamento_online] || 'Status Mercado Pago'}</span>
+                </div>
+              )}
             </div>
 
             <div className="overflow-x-auto">
@@ -418,6 +481,20 @@ export default function Vendas() {
               <div className="text-sm text-gray-600">Desconto: <span className="font-medium">{formatCurrency(detalheVenda.desconto)}</span></div>
               <div className="text-lg font-semibold text-green-600">Total: {formatCurrency(detalheVenda.total)}</div>
             </div>
+
+            {!!detalheVenda.historico_itens?.length && (
+              <div className="border-t pt-4">
+                <h3 className="font-semibold text-gray-700 mb-2">Histórico de itens editados</h3>
+                <div className="space-y-2">
+                  {detalheVenda.historico_itens.map((item) => (
+                    <div key={item.id} className="flex flex-wrap justify-between gap-2 rounded bg-gray-50 p-2 text-sm">
+                      <span>{item.produto_nome} · {item.quantidade} un. · {formatDateTime(item.alterado_em)} · {item.usuario_nome || 'Usuário'}</span>
+                      <span>{formatCurrency(item.total)}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
 
             <div className="border-t pt-4">
               <h3 className="font-semibold text-gray-700 mb-3">Movimentações de Estoque</h3>
@@ -462,13 +539,13 @@ export default function Vendas() {
               </div>
             )}
             <div className="flex justify-end gap-2 border-t pt-4">
-              {detalheVenda.status === 'aberta' && (
+              {podeGerenciar && detalheVenda.status === 'aberta' && !['creating', 'pending'].includes(detalheVenda.status_pagamento_online) && (
                 <>
                   <button type="button" onClick={() => abrirEdicao(detalheVenda)} className="btn-secondary btn-sm">Editar</button>
                   <button type="button" onClick={() => fecharVenda(detalheVenda.id)} className="btn-success btn-sm">Fechar</button>
                 </>
               )}
-              {detalheVenda.status !== 'cancelada' && (
+              {podeGerenciar && detalheVenda.status !== 'cancelada' && !['creating', 'pending'].includes(detalheVenda.status_pagamento_online) && (
                 <button type="button" onClick={() => setCancelarAlvo(detalheVenda)} className="btn-danger btn-sm">Cancelar</button>
               )}
               <button type="button" onClick={() => window.print()} className="btn-secondary btn-sm">Imprimir</button>
@@ -500,7 +577,7 @@ export default function Vendas() {
                 <label className="label">Forma de pagamento</label>
                 <select className="input" value={editando.forma_pagamento} onChange={(e) => setEditando((prev) => ({ ...prev, forma_pagamento: e.target.value }))}>
                   <option value="">Selecione...</option>
-                  {['Dinheiro', 'Cartão de Crédito', 'Cartão de Débito', 'PIX', 'Boleto', 'Cheque'].map((forma) => <option key={forma}>{forma}</option>)}
+                  {['Dinheiro', 'Cartão de Crédito', 'Cartão de Débito', 'PIX', 'Boleto', 'Cheque', 'Mercado Pago'].map((forma) => <option key={forma}>{forma}</option>)}
                 </select>
               </div>
               <div>

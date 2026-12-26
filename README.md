@@ -52,10 +52,34 @@ Configure `DATABASE_URL` nas variáveis de ambiente do serviço do backend usand
 
 Após a migração, o acesso inicial é `admin@empresa.com` / `admin123`, somente se esse usuário ainda não tiver sido cadastrado. A migração não redefine a senha de uma conta já existente. Altere a senha inicial após entrar.
 
+### Backup e restauração do PostgreSQL
+
+Com `pg_dump` e `pg_restore` instalados e o banco configurado no `.env`, execute `npm run backup` dentro de `backend`. Os arquivos customizados são gravados em `backend/backups/` (ignorado pelo Git); configure `BACKUP_DIR` para um volume persistente ou destino protegido, pois o disco de serviços hospedados pode ser temporário.
+
+Restauração substitui objetos do banco de destino. Teste primeiro em um banco separado, confira o arquivo e configure o mesmo destino em `DATABASE_URL`/`DB_*`. A confirmação precisa corresponder exatamente ao host e nome do banco:
+
+```powershell
+$env:RESTORE_CONFIRM = "RESTAURAR db.exemplo.com/minha_base"
+npm run restore -- "D:\backups\minha_base.dump"
+```
+
+O comando recusa a execução sem a confirmação explícita. Não execute restauração em produção sem validar o destino e preservar um backup atual.
+
 ### Publicar o frontend no Render
 O arquivo `render.yaml` configura um Static Site para a pasta `frontend`, com build `npm ci && npm run build`, publicação de `dist` e rewrite para suportar as rotas do React. No Render, crie um Blueprint a partir deste repositório e aplique a configuração. O frontend usará a API definida em `VITE_API_URL`.
 
 Depois que o Static Site for criado, copie a URL pública dele e defina essa URL, sem barra no final, como `CORS_ORIGIN` nas variáveis do serviço backend já existente. O backend precisa permitir a origem do frontend para que o navegador consiga chamar a API.
+
+### Pagamentos online pelo Mercado Pago
+
+O checkout hospedado do Mercado Pago pode ser iniciado na tela **Nova Venda** selecionando **Mercado Pago**. A tela do provedor oferece os meios habilitados para a conta, incluindo Pix, cartão e boleto quando disponíveis. Tokens `TEST-` direcionam para o checkout de sandbox; credenciais de produção usam o checkout real. A confirmação da venda e do financeiro depende do webhook, não do retorno do navegador.
+
+1. Crie uma aplicação em [Suas integrações do Mercado Pago](https://www.mercadopago.com.br/developers/panel/app) e copie o Access Token de teste para validar a integração. Para produção, use as credenciais de produção.
+2. Configure no ambiente do backend: `MERCADO_PAGO_ACCESS_TOKEN`, `MERCADO_PAGO_WEBHOOK_SECRET`, `MERCADO_PAGO_NOTIFICATION_URL` (URL pública HTTPS terminada em `/api/mercado-pago/webhook`) e `FRONTEND_URL` (URL pública do frontend, sem barra final).
+3. Na aplicação do Mercado Pago, configure Webhooks para o evento **Payments** e use a mesma URL definida em `MERCADO_PAGO_NOTIFICATION_URL`. Copie a assinatura secreta gerada para `MERCADO_PAGO_WEBHOOK_SECRET`. Não coloque Access Token ou assinatura no frontend, no Git ou em mensagens.
+4. Execute `npm run migrate` no backend apontando para o banco correto para criar a tabela de tentativas online. Faça backup e confirme o destino antes de executar a migração em banco compartilhado ou produção.
+
+O checkout expira após 24 horas. Enquanto estiver ativo, a venda não pode ser editada/cancelada e o pagamento manual da conta fica bloqueado para evitar duplicidade. Eventos aprovados são registrados no histórico financeiro; estornos integrais e chargebacks recebidos pelo webhook geram lançamentos compensatórios. Se um pagamento aprovado não corresponder ao saldo da conta, ele fica marcado para revisão, sem alterar o saldo automaticamente.
 
 ### 3. Frontend
 ```bash
@@ -65,6 +89,8 @@ npm run dev
 ```
 
 Acesse: **http://localhost:5173**
+
+Painel e produtos exibem uma mensagem clara quando a API falha. Dados demonstrativos só são usados se `VITE_DEMO_MODE=true` estiver explicitamente configurado no ambiente do frontend.
 
 ## Login padrão
 - **Email:** admin@empresa.com

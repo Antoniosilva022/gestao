@@ -1,4 +1,6 @@
 const { pool } = require('../config/database');
+const { reportControllerError } = require('../utils/logger');
+const { checkoutConfiguration } = require('../utils/mercadoPago');
 
 function toNumber(value) {
   const parsed = Number(value);
@@ -22,7 +24,10 @@ async function listar(req, res) {
                SUM(CASE WHEN m.tipo = 'entrada' THEN m.quantidade ELSE 0 END) AS entrada_qtd
         FROM movimentacoes_estoque m
         WHERE m.empresa_id = v.empresa_id
-          AND m.motivo IN ('Venda #' || v.id::text, 'Cancelamento da venda #' || v.id::text)
+          AND (
+            m.motivo IN ('Venda #' || v.id::text, 'Cancelamento da venda #' || v.id::text)
+            OR m.motivo LIKE 'Ajuste da edição da venda #' || v.id::text || '%'
+          )
         GROUP BY m.produto_id
       )
       SELECT 1
@@ -35,12 +40,13 @@ async function listar(req, res) {
         FROM item_q i
         FULL JOIN mov_q m ON m.produto_id = i.produto_id
       ) audit
-      WHERE audit.saida_qtd <> audit.item_qtd
-         OR (v.status = 'cancelada' AND audit.entrada_qtd < audit.item_qtd)
-         OR (v.status <> 'cancelada' AND audit.entrada_qtd > 0)
+      WHERE audit.saida_qtd - audit.entrada_qtd <> CASE WHEN v.status = 'cancelada' THEN 0 ELSE audit.item_qtd END
     )`;
 
-    let query = `SELECT v.*, c.nome as cliente_nome, u.nome as usuario_nome
+    let query = `SELECT v.*, c.nome as cliente_nome, u.nome as usuario_nome,
+                 (SELECT po.status FROM pagamentos_online po
+                  WHERE po.empresa_id=v.empresa_id AND po.venda_id=v.id AND po.provider='mercadopago'
+                  ORDER BY po.id DESC LIMIT 1) AS status_pagamento_online
                  , ${inconsistenciaExpr} as tem_inconsistencia
                  FROM vendas v
                  LEFT JOIN clientes c ON c.id = v.cliente_id
@@ -72,7 +78,7 @@ async function listar(req, res) {
     const { rows } = await pool.query(query, params);
     res.json(rows);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    reportControllerError(res, err, 'Não foi possível carregar as vendas');
   }
 }
 
@@ -105,7 +111,7 @@ async function resumoVendas(req, res) {
     );
     res.json(resumo);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    reportControllerError(res, err, 'Não foi possível calcular o resumo das vendas');
   }
 }
 
@@ -137,7 +143,7 @@ async function relatorioResumo(req, res) {
 
     res.json(resumo);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    reportControllerError(res, err, 'Não foi possível gerar o relatório de vendas');
   }
 }
 
@@ -178,7 +184,7 @@ async function relatorioPorProduto(req, res) {
 
     res.json(rows);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    reportControllerError(res, err, 'Não foi possível gerar o relatório por produto');
   }
 }
 
@@ -212,7 +218,7 @@ async function relatorioPorPagamento(req, res) {
 
     res.json(rows);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    reportControllerError(res, err, 'Não foi possível gerar o relatório por pagamento');
   }
 }
 
@@ -221,7 +227,10 @@ async function buscar(req, res) {
     const empresaId = req.empresaId;
     const vendaId = Number(req.params.id);
     const { rows: [venda] } = await pool.query(
-      `SELECT v.*, c.nome as cliente_nome, u.nome as usuario_nome
+      `SELECT v.*, c.nome as cliente_nome, u.nome as usuario_nome,
+       (SELECT po.status FROM pagamentos_online po
+        WHERE po.empresa_id=v.empresa_id AND po.venda_id=v.id AND po.provider='mercadopago'
+        ORDER BY po.id DESC LIMIT 1) AS status_pagamento_online
        FROM vendas v LEFT JOIN clientes c ON c.id = v.cliente_id LEFT JOIN usuarios u ON u.id = v.usuario_id
        WHERE v.id = $1 AND v.empresa_id = $2`, [vendaId, empresaId]
     );
@@ -237,20 +246,45 @@ async function buscar(req, res) {
        JOIN produtos p ON p.id = m.produto_id AND p.empresa_id = m.empresa_id
        LEFT JOIN usuarios u ON u.id = m.usuario_id
        WHERE m.empresa_id = $1
-         AND m.motivo IN ('Venda #' || $2::text, 'Cancelamento da venda #' || $2::text)
+         AND (
+           m.motivo IN ('Venda #' || $2::text, 'Cancelamento da venda #' || $2::text)
+           OR m.motivo LIKE 'Ajuste da edição da venda #' || $2::text || '%'
+         )
        ORDER BY m.criado_em ASC, m.id ASC`,
       [empresaId, vendaId]
     );
 
-    res.json({ ...venda, itens, movimentacoes });
+    const { rows: historicoItens } = await pool.query(
+      `SELECT h.*, p.nome AS produto_nome, u.nome AS usuario_nome
+       FROM itens_venda_historico h
+       JOIN produtos p ON p.id=h.produto_id AND p.empresa_id=h.empresa_id
+       LEFT JOIN usuarios u ON u.id=h.usuario_id
+       WHERE h.empresa_id=$1 AND h.venda_id=$2
+       ORDER BY h.alterado_em DESC, h.id DESC`,
+      [empresaId, vendaId]
+    );
+
+    res.json({ ...venda, itens, movimentacoes, historico_itens: historicoItens });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    reportControllerError(res, err, 'Não foi possível carregar os detalhes da venda');
   }
 }
 
 async function criar(req, res) {
   const empresaId = req.empresaId;
   const { cliente_id, itens, desconto = 0, forma_pagamento, observacoes } = req.body;
+  if (forma_pagamento === 'Mercado Pago') {
+    try {
+      checkoutConfiguration();
+    } catch (err) {
+      return res.status(503).json({ error: err.message });
+    }
+  }
+  const rawIdempotencyKey = req.get('Idempotency-Key') || req.body?.idempotency_key || null;
+  const idempotencyKey = typeof rawIdempotencyKey === 'string' ? rawIdempotencyKey.trim() : rawIdempotencyKey;
+  if (idempotencyKey && (typeof idempotencyKey !== 'string' || idempotencyKey.length > 100)) {
+    return res.status(400).json({ error: 'Chave de idempotência inválida' });
+  }
   const client = await pool.connect();
   try {
     if (!Array.isArray(itens) || itens.length === 0) {
@@ -258,6 +292,17 @@ async function criar(req, res) {
     }
 
     await client.query('BEGIN');
+    if (idempotencyKey) {
+      await client.query('SELECT pg_advisory_xact_lock($1, hashtext($2))', [empresaId, idempotencyKey]);
+      const { rows: [existing] } = await client.query(
+        'SELECT * FROM vendas WHERE empresa_id=$1 AND idempotency_key=$2',
+        [empresaId, idempotencyKey]
+      );
+      if (existing) {
+        await client.query('COMMIT');
+        return res.status(200).json({ ...existing, duplicado: true });
+      }
+    }
 
     const itensNormalizados = [];
     const produtosAgregados = new Set();
@@ -319,16 +364,22 @@ async function criar(req, res) {
     }
 
     const total = subtotal - descontoVenda;
+    if (forma_pagamento === 'Mercado Pago' && total <= 0) {
+      throw new Error('O total da venda deve ser maior que zero para pagamento online');
+    }
 
     const { rows: [venda] } = await client.query(
-      `INSERT INTO vendas (empresa_id, cliente_id, usuario_id, subtotal, desconto, total, forma_pagamento, observacoes, status)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'aberta') RETURNING *`,
-      [empresaId, cliente_id, req.usuario.id, subtotal, descontoVenda, total, forma_pagamento, observacoes]
+      `INSERT INTO vendas (empresa_id, cliente_id, usuario_id, subtotal, desconto, total, forma_pagamento, observacoes, status, idempotency_key)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'aberta',$9) RETURNING *`,
+      [empresaId, cliente_id, req.usuario.id, subtotal, descontoVenda, total, forma_pagamento, observacoes, idempotencyKey]
     );
 
     const ano = new Date(venda.criado_em).getUTCFullYear();
     const numero = `VND-${ano}-${String(venda.id).padStart(6, '0')}`;
-    await client.query('UPDATE vendas SET numero=$1 WHERE id=$2 AND empresa_id=$3', [numero, venda.id, empresaId]);
+    const { rows: [vendaNumerada] } = await client.query(
+      'UPDATE vendas SET numero=$1 WHERE id=$2 AND empresa_id=$3 RETURNING *',
+      [numero, venda.id, empresaId]
+    );
 
     for (const item of itensNormalizados) {
       await client.query(
@@ -353,10 +404,10 @@ async function criar(req, res) {
     );
 
     await client.query('COMMIT');
-    res.status(201).json(venda);
+    res.status(201).json(vendaNumerada);
   } catch (err) {
     await client.query('ROLLBACK');
-    res.status(400).json({ error: err.message });
+    reportControllerError(res, err, 'Não foi possível registrar a venda', 400);
   } finally {
     client.release();
   }
@@ -381,6 +432,33 @@ async function editar(req, res) {
     if (venda.status !== 'aberta') {
       await client.query('ROLLBACK');
       return res.status(400).json({ error: 'Somente vendas abertas podem ser editadas' });
+    }
+    const { rows: [checkoutAtivo] } = await client.query(
+      `SELECT id FROM pagamentos_online
+       WHERE empresa_id=$1 AND venda_id=$2 AND provider='mercadopago'
+         AND status IN ('creating','pending') AND expira_em > NOW()
+       LIMIT 1`,
+      [empresaId, vendaId]
+    );
+    if (checkoutAtivo) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'A venda não pode ser editada enquanto o checkout estiver ativo' });
+    }
+    const { rows: contasVenda } = await client.query(
+      `SELECT id, valor_pago FROM contas
+       WHERE empresa_id=$1 AND venda_id=$2 AND tipo='receber'
+       ORDER BY id FOR UPDATE`,
+      [empresaId, vendaId]
+    );
+    for (const conta of contasVenda) {
+      const { rows: [pagamento] } = await client.query(
+        'SELECT COALESCE(SUM(valor),0) AS valor_pago FROM pagamentos_contas WHERE empresa_id=$1 AND conta_id=$2',
+        [empresaId, conta.id]
+      );
+      if (Number(conta.valor_pago) > 0 || Number(pagamento.valor_pago) > 0) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({ error: 'Venda com pagamento registrado não pode ser editada' });
+      }
     }
     if (!Array.isArray(itens) || itens.length === 0) {
       await client.query('ROLLBACK');
@@ -422,39 +500,72 @@ async function editar(req, res) {
     const total = subtotal - descontoVenda;
 
     const { rows: itensAntigos } = await client.query(
-      'SELECT produto_id, quantidade FROM itens_venda WHERE venda_id = $1 AND empresa_id = $2',
+      'SELECT * FROM itens_venda WHERE venda_id = $1 AND empresa_id = $2',
       [vendaId, empresaId]
     );
+    const quantidadesAntigas = new Map();
     for (const item of itensAntigos) {
-      await client.query(
-        'UPDATE estoque SET quantidade = quantidade + $1, atualizado_em = NOW() WHERE produto_id = $2 AND empresa_id = $3',
-        [item.quantidade, item.produto_id, empresaId]
+      quantidadesAntigas.set(
+        Number(item.produto_id),
+        (quantidadesAntigas.get(Number(item.produto_id)) || 0) + toNumber(item.quantidade)
       );
     }
+    const quantidadesNovas = new Map(itensNormalizados.map((item) => [item.produto_id, item.quantidade]));
+    const produtoIds = [...new Set([...quantidadesAntigas.keys(), ...quantidadesNovas.keys()])]
+      .sort((a, b) => a - b);
+    const { rows: estoques } = await client.query(
+      `SELECT produto_id, quantidade FROM estoque
+       WHERE empresa_id=$1 AND produto_id=ANY($2::int[])
+       ORDER BY produto_id FOR UPDATE`,
+      [empresaId, produtoIds]
+    );
+    const estoquePorProduto = new Map(estoques.map((item) => [Number(item.produto_id), toNumber(item.quantidade)]));
+    if (estoquePorProduto.size !== produtoIds.length) {
+      throw new Error('Não foi possível localizar o estoque de todos os produtos da venda');
+    }
 
-    await client.query('DELETE FROM movimentacoes_estoque WHERE empresa_id = $1 AND motivo = $2', [empresaId, `Venda #${vendaId}`]);
-    await client.query('DELETE FROM itens_venda WHERE venda_id = $1 AND empresa_id = $2', [vendaId, empresaId]);
+    await client.query(
+      `INSERT INTO itens_venda_historico
+       (empresa_id, venda_id, produto_id, quantidade, preco_unitario, desconto, total, usuario_id, acao)
+       SELECT empresa_id, venda_id, produto_id, quantidade, preco_unitario, desconto, total, $3, 'edicao'
+       FROM itens_venda WHERE empresa_id=$1 AND venda_id=$2`,
+      [empresaId, vendaId, req.usuario.id]
+    );
 
+    for (const produtoId of produtoIds) {
+      const antiga = quantidadesAntigas.get(produtoId) || 0;
+      const nova = quantidadesNovas.get(produtoId) || 0;
+      const diferenca = antiga - nova;
+      const estoqueFinal = estoquePorProduto.get(produtoId) + diferenca;
+      if (estoqueFinal < 0) {
+        const item = itensNormalizados.find((entry) => entry.produto_id === produtoId);
+        throw new Error(`Estoque insuficiente para ${item?.nome || `produto ${produtoId}`}. Disponível: ${estoquePorProduto.get(produtoId) + antiga}`);
+      }
+      if (diferenca !== 0) {
+        await client.query(
+          'UPDATE estoque SET quantidade=$1, atualizado_em=NOW() WHERE empresa_id=$2 AND produto_id=$3',
+          [estoqueFinal, empresaId, produtoId]
+        );
+        await client.query(
+          `INSERT INTO movimentacoes_estoque (empresa_id, produto_id, tipo, quantidade, motivo, usuario_id)
+           VALUES ($1,$2,$3,$4,$5,$6)`,
+          [
+            empresaId,
+            produtoId,
+            diferenca > 0 ? 'saida' : 'entrada',
+            Math.abs(diferenca),
+            `Ajuste da edição da venda #${vendaId}`,
+            req.usuario.id,
+          ]
+        );
+      }
+    }
+
+    await client.query('DELETE FROM itens_venda WHERE venda_id=$1 AND empresa_id=$2', [vendaId, empresaId]);
     for (const item of itensNormalizados) {
-      const { rows: [estoque] } = await client.query(
-        'SELECT quantidade FROM estoque WHERE produto_id = $1 AND empresa_id = $2 FOR UPDATE',
-        [item.produto_id, empresaId]
-      );
-      const estoqueAtual = toNumber(estoque?.quantidade || 0);
-      if (item.quantidade > estoqueAtual) throw new Error(`Estoque insuficiente para ${item.nome}. Disponível: ${estoqueAtual}`);
-
       await client.query(
         'INSERT INTO itens_venda (empresa_id, venda_id, produto_id, quantidade, preco_unitario, desconto, total) VALUES ($1,$2,$3,$4,$5,$6,$7)',
         [empresaId, vendaId, item.produto_id, item.quantidade, item.preco_unitario, item.desconto, item.total]
-      );
-      await client.query(
-        'UPDATE estoque SET quantidade = quantidade - $1, atualizado_em = NOW() WHERE produto_id = $2 AND empresa_id = $3',
-        [item.quantidade, item.produto_id, empresaId]
-      );
-      await client.query(
-        `INSERT INTO movimentacoes_estoque (empresa_id, produto_id, tipo, quantidade, motivo, usuario_id)
-         VALUES ($1,$2,'saida',$3,'Venda #' || $4,$5)`,
-        [empresaId, item.produto_id, item.quantidade, vendaId, req.usuario.id]
       );
     }
 
@@ -467,7 +578,8 @@ async function editar(req, res) {
 
     await client.query(
       `UPDATE contas SET descricao=$1, valor=$2, cliente_id=$3
-       WHERE empresa_id=$4 AND venda_id=$5 AND tipo='receber' AND status='pendente'`,
+       WHERE empresa_id=$4 AND venda_id=$5 AND tipo='receber'
+         AND status IN ('pendente','vencido') AND COALESCE(valor_pago,0)=0`,
       [`Venda #${atualizada.numero || vendaId}`, total, cliente_id || null, empresaId, vendaId]
     );
 
@@ -475,7 +587,7 @@ async function editar(req, res) {
     res.json(atualizada);
   } catch (err) {
     await client.query('ROLLBACK');
-    res.status(400).json({ error: err.message });
+    reportControllerError(res, err, 'Não foi possível editar a venda', 400);
   } finally {
     client.release();
   }
@@ -503,12 +615,47 @@ async function atualizarStatus(req, res) {
       return res.status(404).json({ error: 'Venda não encontrada' });
     }
 
+    if (novoStatus !== 'aberta') {
+      const { rows: [checkoutAtivo] } = await client.query(
+        `SELECT id FROM pagamentos_online
+         WHERE empresa_id=$1 AND venda_id=$2 AND provider='mercadopago'
+           AND status IN ('creating','pending') AND expira_em > NOW()
+         LIMIT 1`,
+        [req.empresaId, venda.id]
+      );
+      if (checkoutAtivo) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({ error: 'A venda não pode ser fechada ou cancelada enquanto o checkout estiver ativo' });
+      }
+    }
+
     if (venda.status === 'cancelada' && novoStatus !== 'cancelada') {
       await client.query('ROLLBACK');
       return res.status(400).json({ error: 'Venda cancelada não pode mudar de status' });
     }
+    if (novoStatus === 'aberta' && venda.status !== 'aberta') {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: 'Venda fechada não pode ser reaberta' });
+    }
 
     if (novoStatus === 'cancelada' && venda.status !== 'cancelada') {
+      const { rows: contasVenda } = await client.query(
+        `SELECT id, valor_pago FROM contas
+         WHERE empresa_id=$1 AND venda_id=$2 AND tipo='receber'
+         ORDER BY id FOR UPDATE`,
+        [req.empresaId, req.params.id]
+      );
+      for (const conta of contasVenda) {
+        const { rows: [pagamento] } = await client.query(
+          'SELECT COALESCE(SUM(valor),0) AS valor_pago FROM pagamentos_contas WHERE empresa_id=$1 AND conta_id=$2',
+          [req.empresaId, conta.id]
+        );
+        if (Number(conta.valor_pago) > 0 || Number(pagamento.valor_pago) > 0) {
+          await client.query('ROLLBACK');
+          return res.status(409).json({ error: 'Estorne os pagamentos vinculados antes de cancelar a venda' });
+        }
+      }
+
       const { rows: itens } = await client.query(
         'SELECT produto_id, quantidade FROM itens_venda WHERE venda_id = $1 AND empresa_id = $2',
         [req.params.id, req.empresaId]
@@ -546,7 +693,7 @@ async function atualizarStatus(req, res) {
     res.json(rows[0]);
   } catch (err) {
     await client.query('ROLLBACK');
-    res.status(400).json({ error: err.message });
+    reportControllerError(res, err, 'Não foi possível atualizar o status da venda', 400);
   } finally {
     client.release();
   }

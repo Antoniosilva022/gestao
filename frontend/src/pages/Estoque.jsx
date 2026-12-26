@@ -4,6 +4,7 @@ import api from '../services/api';
 import toast from 'react-hot-toast';
 import Modal from '../components/Modal';
 import { formatCurrency } from '../utils/format';
+import { useAuth } from '../context/AuthContext';
 
 function escapeCsv(value) {
   if (value === null || value === undefined) return '';
@@ -31,6 +32,8 @@ function coverageLabel(coverage) {
 }
 
 export default function Estoque() {
+  const { usuario } = useAuth();
+  const podeGerenciar = ['admin', 'gerente'].includes(usuario?.perfil);
   const [searchParams, setSearchParams] = useSearchParams();
   const [estoque, setEstoque] = useState([]);
   const [produtos, setProdutos] = useState([]);
@@ -537,7 +540,7 @@ export default function Estoque() {
 
       <div className="card">
         <div className="overflow-x-auto">
-          <table className="w-full">
+          <table className="w-full min-w-[800px]">
             <thead className="bg-gray-50">
               <tr>
                 <th className="table-header">Produto</th>
@@ -721,7 +724,7 @@ export default function Estoque() {
             </button>
           </div>
           <div className="overflow-x-auto max-h-96">
-            <table className="w-full text-sm">
+            <table className="w-full min-w-[750px] text-sm">
               <thead className="bg-gray-50 sticky top-0">
                 <tr>
                   <th className="table-header">Data</th>
@@ -745,8 +748,10 @@ export default function Estoque() {
                     <td className="table-cell">
                       {h.estornado ? (
                         <span className="badge badge-gray">Estornada</span>
-                      ) : (
+                      ) : podeGerenciar ? (
                         <button type="button" onClick={() => estornarMovimentacao(h.id)} className="btn-danger btn-sm">Estornar</button>
+                      ) : (
+                        <span className="text-xs text-gray-400">Somente gerente</span>
                       )}
                     </td>
                   </tr>

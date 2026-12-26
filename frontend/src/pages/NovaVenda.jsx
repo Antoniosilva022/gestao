@@ -17,6 +17,8 @@ export default function NovaVenda() {
   const pagamentoRef = useRef(null);
   const itensRef = useRef(null);
   const descontoRef = useRef(null);
+  const idempotencyKeyRef = useRef(null);
+  if (!idempotencyKeyRef.current) idempotencyKeyRef.current = crypto.randomUUID();
   const [clientes, setClientes] = useState([]);
   const [produtos, setProdutos] = useState([]);
   const [clienteId, setClienteId] = useState('');
@@ -224,17 +226,31 @@ export default function NovaVenda() {
     if (parseFloat(total) < 0) return toast.error('Total da venda não pode ser negativo');
     setLoading(true);
     try {
-      await api.post('/vendas', {
+      const { data: venda } = await api.post('/vendas', {
         cliente_id: clienteId || null,
         itens: itens.map((i) => ({ produto_id: i.produto_id, quantidade: i.quantidade, preco_unitario: i.preco_unitario, desconto: i.desconto })),
         desconto: parseFloat(desconto || 0),
         forma_pagamento: formaPagamento,
         observacoes,
-      });
+      }, { headers: { 'Idempotency-Key': idempotencyKeyRef.current } });
+      if (formaPagamento === 'Mercado Pago') {
+        try {
+          const { data: checkout } = await api.post(`/mercado-pago/vendas/${venda.id}/checkout`);
+          window.location.assign(checkout.checkout_url);
+          return;
+        } catch (checkoutError) {
+          toast.error(checkoutError.response?.data?.error || 'Venda registrada, mas não foi possível iniciar o pagamento. Tente novamente na página Vendas.');
+          navigate('/vendas');
+          return;
+        }
+      }
       toast.success('Venda registrada com sucesso!');
       navigate('/vendas');
     } catch (err) {
       toast.error(err.response?.data?.error || 'Erro ao registrar venda');
+      if (err.response && err.response.status >= 400 && err.response.status < 500) {
+        idempotencyKeyRef.current = crypto.randomUUID();
+      }
     } finally {
       setLoading(false);
     }
@@ -264,7 +280,9 @@ export default function NovaVenda() {
                 onChange={(e) => setFormaPagamento(e.target.value)}
               >
                 <option value="">Selecione...</option>
-                {['Dinheiro', 'Cartão de Crédito', 'Cartão de Débito', 'PIX', 'Boleto', 'Cheque'].map((f) => <option key={f}>{f}</option>)}
+                {['Dinheiro', 'Cartão de Crédito', 'Cartão de Débito', 'PIX', 'Boleto', 'Cheque', 'Mercado Pago'].map((f) => (
+                  <option key={f} value={f}>{f === 'Mercado Pago' ? 'Mercado Pago (Pix, cartão ou boleto)' : f}</option>
+                ))}
               </select>
               {erroPagamento && <p className="mt-1 text-xs text-red-600">Selecione uma forma de pagamento para continuar.</p>}
             </div>
@@ -334,18 +352,19 @@ export default function NovaVenda() {
               {produtosFiltrados.length} produto(s) disponíveis
             </div>
           </div>
-          <div className="flex gap-3">
-            <div className="input flex-1 flex items-center bg-gray-50 text-gray-700" aria-live="polite">
+          <div className="flex flex-col gap-3 sm:flex-row">
+            <div className="input flex min-w-0 flex-1 items-center bg-gray-50 text-gray-700" aria-live="polite">
               {produtoSel
                 ? produtos.find((p) => String(p.id) === produtoSel)?.nome || 'Produto selecionado'
                 : 'Nenhum produto selecionado'}
             </div>
-            <input type="number" min="1" step="1" className="input w-24" value={qtde} onChange={(e) => setQtde(e.target.value)} placeholder="Qtde" />
+            <input type="number" min="1" step="1" className="input w-full sm:w-24" value={qtde} onChange={(e) => setQtde(e.target.value)} placeholder="Qtde" />
             <button type="button" onClick={addItem} className="btn-primary whitespace-nowrap">+ Adicionar</button>
           </div>
 
           {itens.length > 0 && (
-            <table className="w-full mt-2">
+            <div className="mt-2 overflow-x-auto">
+            <table className="w-full min-w-[680px]">
               <thead className="bg-gray-50">
                 <tr>
                   <th className="table-header">Produto</th>
@@ -391,6 +410,7 @@ export default function NovaVenda() {
                 ))}
               </tbody>
             </table>
+            </div>
           )}
 
           <div className="border-t pt-4 space-y-2 text-right">

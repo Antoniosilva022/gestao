@@ -22,6 +22,6 @@ router.post(
   validate,
   ctrl.movimentar
 );
-router.post('/historico/:id/estornar', [param('id').isInt({ min: 1 })], validate, ctrl.estornar);
+router.post('/historico/:id/estornar', allowRoles('admin', 'gerente'), [param('id').isInt({ min: 1 })], validate, ctrl.estornar);
 
 module.exports = router;

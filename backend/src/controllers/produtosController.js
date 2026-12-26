@@ -1,4 +1,5 @@
 const { pool } = require('../config/database');
+const { normalizeProductImage, productImageBytes } = require('../utils/productImage');
 
 function normalizeCategoriaId(categoriaId) {
   return categoriaId === '' || categoriaId === undefined ? null : categoriaId;
@@ -27,7 +28,12 @@ async function listar(req, res) {
     const empresaId = req.empresaId;
     const { search = '', ativo = 'true', categoria_id = '', fornecedor = '', estoque = '', ordem = '' } = req.query;
     const params = [empresaId, ativo === 'true'];
-    let query = `SELECT p.*, c.nome as categoria_nome, COALESCE(e.quantidade, 0) as estoque_atual
+    let query = `SELECT p.id, p.empresa_id, p.nome, p.descricao, p.preco, p.custo, p.unidade,
+              p.categoria_id, p.codigo, p.material, p.banho, p.tamanho, p.peso_gramas,
+              CASE WHEN p.foto_url LIKE 'data:image/webp;base64,%' THEN NULL ELSE p.foto_url END AS foto_url,
+              (p.foto_url LIKE 'data:image/webp;base64,%') AS tem_imagem,
+              p.marca, p.fornecedor, p.codigo_barras, p.ativo, p.criado_em,
+              c.nome as categoria_nome, COALESCE(e.quantidade, 0) as estoque_atual
              , COALESCE(e.quantidade_minima, 0) as quantidade_minima
        FROM produtos p
        LEFT JOIN categorias c ON c.id = p.categoria_id AND c.empresa_id = p.empresa_id
@@ -104,6 +110,23 @@ async function buscarPorCodigo(req, res) {
   }
 }
 
+async function imagem(req, res) {
+  try {
+    const { rows: [produto] } = await pool.query(
+      'SELECT foto_url FROM produtos WHERE id=$1 AND empresa_id=$2',
+      [req.params.id, req.empresaId]
+    );
+    const bytes = productImageBytes(produto?.foto_url);
+    if (!bytes) return res.status(404).json({ error: 'Imagem do produto não encontrada' });
+
+    res.set('Cache-Control', 'private, no-store');
+    res.set('X-Content-Type-Options', 'nosniff');
+    res.type('image/webp').send(bytes);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+}
+
 async function criar(req, res) {
   const empresaId = req.empresaId;
   const { nome, descricao, preco, custo, unidade, categoria_id, codigo, estoque_atual, quantidade_minima, material, banho, tamanho, peso_gramas, foto_url, marca, fornecedor, codigo_barras } = req.body;
@@ -114,10 +137,11 @@ async function criar(req, res) {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    const fotoNormalizada = normalizeProductImage(foto_url);
     const { rows } = await client.query(
       `INSERT INTO produtos (empresa_id, nome, descricao, preco, custo, unidade, categoria_id, codigo, material, banho, tamanho, peso_gramas, foto_url, marca, fornecedor, codigo_barras)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING *`,
-      [empresaId, nome, descricao, preco, custo, unidade, categoriaId, codigoNormalizado, normalizeTexto(material), normalizeTexto(banho), normalizeTexto(tamanho), normalizePeso(peso_gramas), normalizeTexto(foto_url), normalizeTexto(marca), normalizeTexto(fornecedor), normalizeTexto(codigo_barras)]
+      [empresaId, nome, descricao, preco, custo, unidade, categoriaId, codigoNormalizado, normalizeTexto(material), normalizeTexto(banho), normalizeTexto(tamanho), normalizePeso(peso_gramas), fotoNormalizada, normalizeTexto(marca), normalizeTexto(fornecedor), normalizeTexto(codigo_barras)]
     );
     await client.query(
       'INSERT INTO estoque (empresa_id, produto_id, quantidade, quantidade_minima) VALUES ($1, $2, $3, $4)',
@@ -143,11 +167,14 @@ async function atualizar(req, res) {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    const fotoNormalizada = normalizeProductImage(foto_url);
     const { rows } = await client.query(
       `UPDATE produtos SET nome=$1, descricao=$2, preco=$3, custo=$4, unidade=$5, categoria_id=$6, codigo=$7, ativo=$8,
-              material=$9, banho=$10, tamanho=$11, peso_gramas=$12, foto_url=$13, marca=$14, fornecedor=$15, codigo_barras=$16
+              material=$9, banho=$10, tamanho=$11, peso_gramas=$12,
+              foto_url=CASE WHEN $19 THEN NULL ELSE COALESCE($13,foto_url) END,
+              marca=$14, fornecedor=$15, codigo_barras=$16
        WHERE id=$17 AND empresa_id = $18 RETURNING *`,
-      [nome, descricao, preco, custo, unidade, categoriaId, codigoNormalizado, ativo !== false, normalizeTexto(material), normalizeTexto(banho), normalizeTexto(tamanho), normalizePeso(peso_gramas), normalizeTexto(foto_url), normalizeTexto(marca), normalizeTexto(fornecedor), normalizeTexto(codigo_barras), req.params.id, empresaId]
+      [nome, descricao, preco, custo, unidade, categoriaId, codigoNormalizado, ativo !== false, normalizeTexto(material), normalizeTexto(banho), normalizeTexto(tamanho), normalizePeso(peso_gramas), fotoNormalizada, normalizeTexto(marca), normalizeTexto(fornecedor), normalizeTexto(codigo_barras), req.params.id, empresaId, req.body.remover_foto === true]
     );
     if (!rows.length) {
       await client.query('ROLLBACK');
@@ -199,4 +226,4 @@ async function criarCategoria(req, res) {
   }
 }
 
-module.exports = { listar, buscar, buscarPorCodigo, criar, atualizar, excluir, listarCategorias, criarCategoria };
+module.exports = { listar, buscar, buscarPorCodigo, imagem, criar, atualizar, excluir, listarCategorias, criarCategoria };

@@ -12,6 +12,83 @@ const EMPTY = { nome: '', descricao: '', preco: '', custo: '', unidade: 'UN', ca
 const UNIDADES = ['UN', 'PAR', 'KIT', 'CX', 'PC', 'M'];
 const MATERIAIS = ['Latão', 'Aço Inoxidável', 'Prata 925', 'Zamá', 'Resina', 'Couro', 'Pedra Natural', 'Pérola', 'Cristal'];
 const BANHOS = ['Sem banho', 'Ouro 18k', 'Ouro Rose', 'Ródio', 'Ródio Negro', 'Prata Velha', 'Níquel Free'];
+const MAX_IMAGE_BYTES = 1_000_000;
+
+async function compressProductImage(file) {
+  if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
+    throw new Error('Escolha uma imagem JPG, PNG ou WebP');
+  }
+  if (file.size > 8 * 1024 * 1024) {
+    throw new Error('A imagem original deve ter no máximo 8 MB');
+  }
+
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const image = new Image();
+    image.src = objectUrl;
+    await image.decode();
+    if (image.naturalWidth * image.naturalHeight > 25_000_000) {
+      throw new Error('A resolução da imagem é muito grande');
+    }
+
+    const scale = Math.min(1, 1200 / Math.max(image.naturalWidth, image.naturalHeight));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
+    canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
+    const context = canvas.getContext('2d');
+    if (!context) throw new Error('Não foi possível processar a imagem');
+    context.drawImage(image, 0, 0, canvas.width, canvas.height);
+
+    const compressed = canvas.toDataURL('image/webp', 0.8);
+    if (!compressed.startsWith('data:image/webp;base64,')) {
+      throw new Error('Este navegador não conseguiu converter a imagem');
+    }
+    if (Math.ceil((compressed.length - compressed.indexOf(',') - 1) * 0.75) > MAX_IMAGE_BYTES) {
+      throw new Error('A imagem comprimida ultrapassa 1 MB');
+    }
+    return compressed;
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
+function ProductPhoto({ produto }) {
+  const [source, setSource] = useState(produto.foto_url || '');
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    let objectUrl = null;
+    setFailed(false);
+
+    if (!produto.tem_imagem) {
+      setSource(produto.foto_url || '');
+      return () => { active = false; };
+    }
+
+    setSource('');
+    api.get(`/produtos/${produto.id}/imagem`, { responseType: 'blob' })
+      .then(({ data }) => {
+        objectUrl = URL.createObjectURL(data);
+        if (active) setSource(objectUrl);
+        else URL.revokeObjectURL(objectUrl);
+      })
+      .catch(() => {
+        if (active) setFailed(true);
+      });
+
+    return () => {
+      active = false;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [produto.id, produto.tem_imagem, produto.foto_url]);
+
+  if (failed) {
+    return <div className="mb-3 flex h-32 items-center justify-center rounded-lg bg-gray-100 text-sm text-gray-500">Imagem indisponível</div>;
+  }
+  if (!source) return null;
+  return <img src={source} alt={produto.nome} className="mb-3 h-32 w-full rounded-lg object-cover" />;
+}
 
 function classifyStock(quantidade, minimo) {
   if (quantidade <= 0) return 'baixo';
@@ -28,6 +105,11 @@ export default function Produtos() {
   const [modal, setModal] = useState(false);
   const [showCategoriaInline, setShowCategoriaInline] = useState(false);
   const [form, setForm] = useState(EMPTY);
+  const [imagemProduto, setImagemProduto] = useState(null);
+  const [imagemPreview, setImagemPreview] = useState('');
+  const [removerFoto, setRemoverFoto] = useState(false);
+  const [processandoImagem, setProcessandoImagem] = useState(false);
+  const imagemInputRef = useRef(null);
   const [categoriaForm, setCategoriaForm] = useState({ nome: '', descricao: '' });
   const [editId, setEditId] = useState(null);
   const [loading, setLoading] = useState(false);
@@ -58,17 +140,31 @@ export default function Produtos() {
     if (ordem) params.set('ordem', ordem);
     api.get(`/produtos?${params}`)
       .then((r) => setProdutos(r.data))
-      .catch(() => setProdutos(demoProdutos.filter((p) => {
-        const matchesSearch = !search || p.nome.toLowerCase().includes(search.toLowerCase()) || p.codigo.toLowerCase().includes(search.toLowerCase());
-        const matchesAtivo = filtroAtivo === 'true' ? p.ativo !== false : p.ativo === false;
-        return matchesSearch && matchesAtivo;
-      })));
+      .catch((err) => {
+        if (import.meta.env.VITE_DEMO_MODE === 'true') {
+          setProdutos(demoProdutos.filter((p) => {
+            const matchesSearch = !search || p.nome.toLowerCase().includes(search.toLowerCase()) || String(p.codigo || '').toLowerCase().includes(search.toLowerCase());
+            const matchesAtivo = filtroAtivo === 'true' ? p.ativo !== false : p.ativo === false;
+            return matchesSearch && matchesAtivo;
+          }));
+          return;
+        }
+        setProdutos([]);
+        toast.error(err.response?.data?.error || 'Não foi possível carregar os produtos');
+      });
   }
 
   function loadCategorias() {
     api.get('/produtos/categorias')
       .then((r) => setCategorias(r.data))
-      .catch(() => setCategorias(demoCategorias));
+      .catch((err) => {
+        if (import.meta.env.VITE_DEMO_MODE === 'true') {
+          setCategorias(demoCategorias);
+          return;
+        }
+        setCategorias([]);
+        toast.error(err.response?.data?.error || 'Não foi possível carregar as categorias');
+      });
   }
 
   useEffect(() => {
@@ -104,8 +200,46 @@ export default function Produtos() {
 
   function openNovo() {
     setForm(EMPTY);
+    setImagemProduto(null);
+    setImagemPreview('');
+    setRemoverFoto(false);
+    if (imagemInputRef.current) imagemInputRef.current.value = '';
     setEditId(null);
     setModal(true);
+  }
+
+  async function handleSelecionarImagem(event) {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    setProcessandoImagem(true);
+    try {
+      const imagem = await compressProductImage(file);
+      setImagemProduto(imagem);
+      setImagemPreview(imagem);
+      setRemoverFoto(false);
+      setForm((previous) => ({ ...previous, foto_url: '' }));
+    } catch (error) {
+      toast.error(error.message || 'Não foi possível carregar a imagem');
+    } finally {
+      setProcessandoImagem(false);
+      event.target.value = '';
+    }
+  }
+
+  function handleFotoUrlChange(event) {
+    const fotoUrl = event.target.value;
+    setForm((previous) => ({ ...previous, foto_url: fotoUrl }));
+    setImagemProduto(null);
+    setImagemPreview(fotoUrl);
+    setRemoverFoto(fotoUrl.trim() === '');
+  }
+
+  function limparFoto() {
+    setImagemProduto(null);
+    setImagemPreview('');
+    setForm((previous) => ({ ...previous, foto_url: '' }));
+    setRemoverFoto(true);
+    if (imagemInputRef.current) imagemInputRef.current.value = '';
   }
 
   async function handleBarcodeScan(event) {
@@ -119,11 +253,16 @@ export default function Produtos() {
     setScannerLoading(true);
     try {
       const { data: produto } = await api.get(`/produtos/codigo/${encodeURIComponent(codigo)}`);
+      const imagemIncorporada = produto.foto_url?.startsWith('data:image/webp;base64,') ? produto.foto_url : null;
       setForm({
         ...produto,
+        foto_url: imagemIncorporada ? '' : produto.foto_url || '',
         estoque_atual: produto.estoque_atual ?? '',
         quantidade_minima: produto.quantidade_minima ?? '',
       });
+      setImagemProduto(imagemIncorporada);
+      setImagemPreview(produto.foto_url || '');
+      setRemoverFoto(false);
       setEditId(produto.id);
       setModal(true);
       setScannerOpen(false);
@@ -147,6 +286,10 @@ export default function Produtos() {
       }
 
       setForm({ ...EMPTY, codigo });
+      setImagemProduto(null);
+      setImagemPreview('');
+      setRemoverFoto(false);
+      if (imagemInputRef.current) imagemInputRef.current.value = '';
       setEditId(null);
       setModal(true);
       setScannerOpen(false);
@@ -157,14 +300,24 @@ export default function Produtos() {
     }
   }
 
-  function openEditar(p) {
-    setForm({
-      ...p,
-      estoque_atual: p.estoque_atual ?? '',
-      quantidade_minima: p.quantidade_minima ?? '',
-    });
-    setEditId(p.id);
-    setModal(true);
+  async function openEditar(p) {
+    try {
+      const { data: produto } = p.tem_imagem ? await api.get(`/produtos/${p.id}`) : { data: p };
+      const imagemIncorporada = produto.foto_url?.startsWith('data:image/webp;base64,') ? produto.foto_url : null;
+      setForm({
+        ...produto,
+        foto_url: imagemIncorporada ? '' : produto.foto_url || '',
+        estoque_atual: produto.estoque_atual ?? '',
+        quantidade_minima: produto.quantidade_minima ?? '',
+      });
+      setImagemProduto(imagemIncorporada);
+      setImagemPreview(produto.foto_url || '');
+      setRemoverFoto(false);
+      setEditId(produto.id);
+      setModal(true);
+    } catch (err) {
+      toast.error(err.response?.data?.error || 'Não foi possível carregar os dados da peça');
+    }
   }
   function openNovaCategoria() {
     setCategoriaForm({ nome: '', descricao: '' });
@@ -184,6 +337,8 @@ export default function Produtos() {
     try {
       const payload = {
         ...form,
+        foto_url: imagemProduto || form.foto_url || null,
+        remover_foto: removerFoto,
         categoria_id: form.categoria_id || null,
         peso_gramas: form.peso_gramas === '' ? null : Number(form.peso_gramas),
         estoque_atual: form.estoque_atual === '' ? 0 : Number(form.estoque_atual),
@@ -198,6 +353,9 @@ export default function Produtos() {
         toast.success('Peça cadastrada!');
       }
       setModal(false);
+      setImagemProduto(null);
+      setImagemPreview('');
+      setRemoverFoto(false);
       await load();
     } catch (err) {
       toast.error(err.response?.data?.error || 'Erro ao salvar');
@@ -263,17 +421,27 @@ export default function Produtos() {
     await load();
   }
 
-  function duplicarProduto(produto) {
-    setForm({
-      ...produto,
-      nome: `${produto.nome} - Cópia`,
-      codigo: '',
-      codigo_barras: '',
-      estoque_atual: 0,
-      quantidade_minima: produto.quantidade_minima ?? 0,
-    });
-    setEditId(null);
-    setModal(true);
+  async function duplicarProduto(produto) {
+    try {
+      const { data: original } = produto.tem_imagem ? await api.get(`/produtos/${produto.id}`) : { data: produto };
+      const imagemIncorporada = original.foto_url?.startsWith('data:image/webp;base64,') ? original.foto_url : null;
+      setForm({
+        ...original,
+        nome: `${original.nome} - Cópia`,
+        codigo: '',
+        codigo_barras: '',
+        foto_url: imagemIncorporada ? '' : original.foto_url || '',
+        estoque_atual: 0,
+        quantidade_minima: original.quantidade_minima ?? 0,
+      });
+      setImagemProduto(imagemIncorporada);
+      setImagemPreview(original.foto_url || '');
+      setRemoverFoto(false);
+      setEditId(null);
+      setModal(true);
+    } catch (err) {
+      toast.error(err.response?.data?.error || 'Não foi possível duplicar a peça');
+    }
   }
 
   function exportarPecas() {
@@ -454,7 +622,7 @@ export default function Produtos() {
           <div className="mt-4 grid gap-4 md:grid-cols-2 xl:grid-cols-3">
             {produtos.map((p) => (
               <div key={p.id} className="rounded-xl border border-gray-200 p-4">
-                {p.foto_url && <img src={p.foto_url} alt={p.nome} className="mb-3 h-32 w-full rounded-lg object-cover" />}
+                {(p.foto_url || p.tem_imagem) && <ProductPhoto produto={p} />}
                 <div className="flex items-start justify-between gap-2">
                   <div>
                     <h3 className="font-semibold text-gray-800">{p.nome}</h3>
@@ -573,7 +741,32 @@ export default function Produtos() {
               </div>
               <div className="col-span-2">
                 <label className="label">Foto da peça (URL)</label>
-                <input className="input" type="url" placeholder="https://..." {...f('foto_url')} />
+                <input
+                  className="input"
+                  type="url"
+                  placeholder="https://..."
+                  value={form.foto_url || ''}
+                  onChange={handleFotoUrlChange}
+                />
+              </div>
+              <div className="col-span-2">
+                <label className="label">Ou envie uma imagem</label>
+                <input
+                  ref={imagemInputRef}
+                  className="input"
+                  type="file"
+                  accept="image/jpeg,image/png,image/webp"
+                  onChange={handleSelecionarImagem}
+                  disabled={processandoImagem}
+                />
+                <p className="mt-1 text-xs text-gray-500">JPG, PNG ou WebP. A imagem será ajustada e salva no cadastro da peça (até 1 MB).</p>
+                {processandoImagem && <p className="mt-2 text-sm text-blue-700">Preparando imagem...</p>}
+                {imagemPreview && (
+                  <div className="mt-3 flex flex-wrap items-start gap-3">
+                    <img src={imagemPreview} alt="Pré-visualização da peça" className="h-28 w-28 rounded-lg border object-cover" />
+                    <button type="button" className="btn-secondary btn-sm" onClick={limparFoto} disabled={processandoImagem}>Remover imagem</button>
+                  </div>
+                )}
               </div>
               <div>
                 <label className="label">Preço de Venda *</label>
@@ -655,7 +848,7 @@ export default function Produtos() {
             </div>
             <div className="flex justify-end gap-3 pt-2">
               <button type="button" onClick={() => setModal(false)} className="btn-secondary">Cancelar</button>
-              <button type="submit" disabled={loading} className="btn-primary">{loading ? 'Salvando...' : 'Salvar'}</button>
+              <button type="submit" disabled={loading || processandoImagem} className="btn-primary">{loading ? 'Salvando...' : 'Salvar'}</button>
             </div>
           </form>
         </Modal>

@@ -1,5 +1,5 @@
 const router = require('express').Router();
-const { body, param } = require('express-validator');
+const { body, header, param } = require('express-validator');
 const ctrl = require('../controllers/vendasController');
 const { authMiddleware } = require('../middleware/auth');
 const { validate } = require('../middleware/validate');
@@ -7,6 +7,13 @@ const { allowRoles } = require('../middleware/roles');
 
 router.use(authMiddleware);
 router.use(allowRoles('admin', 'gerente', 'operador'));
+function gerenteAoCancelar(req, res, next) {
+	if (req.body.status === 'cancelada') {
+		return allowRoles('admin', 'gerente')(req, res, next);
+	}
+	next();
+}
+
 router.get('/', ctrl.listar);
 router.get('/resumo', ctrl.resumoVendas);
 router.get('/relatorio/resumo', ctrl.relatorioResumo);
@@ -16,6 +23,7 @@ router.get('/:id', [param('id').isInt({ min: 1 }).withMessage('Id da venda invá
 router.post(
 	'/',
 	[
+		header('Idempotency-Key').optional().isLength({ min: 1, max: 100 }).withMessage('Chave de idempotência inválida'),
 		body('cliente_id').optional({ nullable: true }).isInt({ min: 1 }).withMessage('Cliente inválido'),
 		body('itens').isArray({ min: 1 }).withMessage('Adicione pelo menos um item para registrar a venda'),
 		body('itens.*.produto_id').isInt({ min: 1 }).withMessage('Produto inválido'),
@@ -41,6 +49,7 @@ router.put(
 		body('forma_pagamento').optional().isString().trim().isLength({ min: 1, max: 50 }).withMessage('Forma de pagamento inválida'),
 		body('observacoes').optional().isString().trim().isLength({ max: 1000 }).withMessage('Observações muito longas')
 	],
+	allowRoles('admin', 'gerente'),
 	validate,
 	ctrl.editar
 );
@@ -51,6 +60,7 @@ router.patch(
 		body('status').isIn(['aberta', 'fechada', 'cancelada']).withMessage('Status inválido')
 	],
 	validate,
+	gerenteAoCancelar,
 	ctrl.atualizarStatus
 );
 

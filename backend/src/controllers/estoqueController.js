@@ -1,4 +1,5 @@
 const { pool } = require('../config/database');
+const { reportControllerError } = require('../utils/logger');
 
 async function listar(req, res) {
   try {
@@ -12,7 +13,7 @@ async function listar(req, res) {
     );
     res.json(rows);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    reportControllerError(res, err, 'Não foi possível carregar o estoque');
   }
 }
 
@@ -26,7 +27,7 @@ async function estoqueBaixo(req, res) {
     );
     res.json(rows);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    reportControllerError(res, err, 'Não foi possível carregar os alertas de estoque');
   }
 }
 
@@ -42,7 +43,7 @@ async function movimentar(req, res) {
   try {
     await client.query('BEGIN');
     if (tipo === 'saida') {
-      const { rows } = await client.query('SELECT quantidade FROM estoque WHERE produto_id = $1 AND empresa_id = $2', [produto_id, empresaId]);
+      const { rows } = await client.query('SELECT quantidade FROM estoque WHERE produto_id = $1 AND empresa_id = $2 FOR UPDATE', [produto_id, empresaId]);
       if (!rows.length || rows[0].quantidade < quantidade) {
         throw new Error('Estoque insuficiente');
       }
@@ -60,7 +61,7 @@ async function movimentar(req, res) {
     res.status(201).json(rows[0]);
   } catch (err) {
     await client.query('ROLLBACK');
-    res.status(400).json({ error: err.message });
+    reportControllerError(res, err, 'Não foi possível registrar a movimentação', 400);
   } finally {
     client.release();
   }
@@ -84,7 +85,7 @@ async function historico(req, res) {
     const { rows } = await pool.query(query, params);
     res.json(rows);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    reportControllerError(res, err, 'Não foi possível carregar o histórico de estoque');
   }
 }
 
@@ -94,7 +95,8 @@ async function estornar(req, res) {
     await client.query('BEGIN');
     const { rows: [movimento] } = await client.query(
       `SELECT * FROM movimentacoes_estoque
-       WHERE id=$1 AND empresa_id=$2 AND COALESCE(estornado,false)=false`,
+       WHERE id=$1 AND empresa_id=$2 AND COALESCE(estornado,false)=false
+       FOR UPDATE`,
       [req.params.id, req.empresaId]
     );
     if (!movimento) {
@@ -104,7 +106,7 @@ async function estornar(req, res) {
 
     if (movimento.tipo === 'entrada') {
       const { rows: [estoque] } = await client.query(
-        'SELECT quantidade FROM estoque WHERE produto_id=$1 AND empresa_id=$2',
+        'SELECT quantidade FROM estoque WHERE produto_id=$1 AND empresa_id=$2 FOR UPDATE',
         [movimento.produto_id, req.empresaId]
       );
       if (!estoque || Number(estoque.quantidade) < Number(movimento.quantidade)) {
@@ -119,10 +121,11 @@ async function estornar(req, res) {
        WHERE produto_id=$2 AND empresa_id=$3`,
       [movimento.quantidade, movimento.produto_id, req.empresaId]
     );
-    await client.query(
-      'UPDATE movimentacoes_estoque SET estornado=true WHERE id=$1 AND empresa_id=$2',
+    const { rowCount } = await client.query(
+      'UPDATE movimentacoes_estoque SET estornado=true WHERE id=$1 AND empresa_id=$2 AND COALESCE(estornado,false)=false',
       [movimento.id, req.empresaId]
     );
+    if (!rowCount) throw new Error('Movimentação já estornada');
     const { rows: [novo] } = await client.query(
       `INSERT INTO movimentacoes_estoque
        (empresa_id, produto_id, tipo, quantidade, motivo, usuario_id)
@@ -133,7 +136,7 @@ async function estornar(req, res) {
     res.status(201).json(novo);
   } catch (err) {
     await client.query('ROLLBACK');
-    res.status(400).json({ error: err.message });
+    reportControllerError(res, err, 'Não foi possível estornar a movimentação', 400);
   } finally {
     client.release();
   }

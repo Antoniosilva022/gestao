@@ -36,14 +36,26 @@ function StatCard({ label, value, icon, color = 'blue', sub, to }) {
 export default function Dashboard() {
   const [dados, setDados] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [erro, setErro] = useState('');
   const [metaMensal, setMetaMensal] = useState(() => Number(localStorage.getItem('meta_mensal') || 0));
 
-  useEffect(() => {
+  function carregar() {
+    setLoading(true);
+    setErro('');
     api.get('/dashboard')
       .then((r) => setDados(r.data))
-      .catch(() => setDados(demoDashboard))
+      .catch((error) => {
+        if (import.meta.env.VITE_DEMO_MODE === 'true') {
+          setDados(demoDashboard);
+          return;
+        }
+        setDados(null);
+        setErro(error.response?.data?.error || 'Não foi possível carregar o painel. Verifique a conexão e tente novamente.');
+      })
       .finally(() => setLoading(false));
-  }, []);
+  }
+
+  useEffect(() => { carregar(); }, []);
 
   const metas = useMemo(() => {
     if (!dados) return null;
@@ -55,7 +67,14 @@ export default function Dashboard() {
   }, [dados, metaMensal]);
 
   if (loading) return <div className="flex h-64 items-center justify-center text-gray-400">Carregando...</div>;
-  if (!dados) return null;
+  if (!dados) {
+    return (
+      <div role="alert" className="m-4 rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-800">
+        <p>{erro || 'Os dados do painel não estão disponíveis.'}</p>
+        <button type="button" onClick={carregar} className="mt-2 font-semibold underline">Tentar novamente</button>
+      </div>
+    );
+  }
 
   const periodo = dados.vendas_periodo || {};
   const financeiro = dados.financeiro || {};

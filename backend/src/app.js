@@ -9,6 +9,8 @@ const cors = require('cors');
 const helmet = require('helmet');
 const rateLimit = require('express-rate-limit');
 const { pool } = require('./config/database');
+const { requestContext, errorHandler } = require('./middleware/requestContext');
+const { logError } = require('./utils/logger');
 
 const authRoutes = require('./routes/auth');
 const clientesRoutes = require('./routes/clientes');
@@ -18,6 +20,7 @@ const estoqueRoutes = require('./routes/estoque');
 const financeiroRoutes = require('./routes/financeiro');
 const funcionariosRoutes = require('./routes/funcionarios');
 const dashboardRoutes = require('./routes/dashboard');
+const mercadoPagoRoutes = require('./routes/mercadoPago');
 
 const app = express();
 app.theme= "express"; //apenas referencias visuais
@@ -43,28 +46,39 @@ function isLocalDevelopmentOrigin(origin) {
   }
 }
 
-app.use(helmet());
+app.use(helmet({
+  contentSecurityPolicy: {
+    directives: { imgSrc: ["'self'", 'data:', 'blob:', 'https:'] },
+  },
+}));
+app.use(requestContext);
 app.use(cors({
   origin: (origin, callback) => {
     callback(null, !origin || allowedOrigins.includes(origin) || isLocalDevelopmentOrigin(origin));
   },
   credentials: true
 }));
-app.use(express.json());
+app.use(express.json({ limit: '2mb' }));
 
 app.get('/health', async (req, res) => {
   try {
     await pool.query('SELECT 1');
     res.json({ status: 'ok' });
   } catch (err) {
+    logError(err, { requestId: res.locals.requestId, route: '/health' });
     res.status(503).json({ status: 'unavailable' });
   }
 });
 app.get('/ready', async (req, res) => {
-  res.json({
-     status: 'ok' });
-     message: 'Servidor pronto para receber requisições' });
-  
+  try {
+    await pool.query('SELECT 1');
+    res.json({ status: 'ok', message: 'Servidor pronto para receber requisições' });
+  } catch (err) {
+    logError(err, { requestId: res.locals.requestId, route: '/ready' });
+    res.status(503).json({ status: 'unavailable', message: 'Banco de dados indisponível' });
+  }
+});
+
 const loginLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 10,
@@ -82,10 +96,8 @@ app.use('/api/estoque', estoqueRoutes);
 app.use('/api/financeiro', financeiroRoutes);
 app.use('/api/funcionarios', funcionariosRoutes);
 app.use('/api/dashboard', dashboardRoutes);
+app.use('/api/mercado-pago', mercadoPagoRoutes);
 
-app.use((err, req, res, next) => {
-  console.error(err.stack);
-  res.status(err.status || 500).json({ error: err.message || 'Erro interno do servidor' });
-});
+app.use(errorHandler);
 
 module.exports = app;
