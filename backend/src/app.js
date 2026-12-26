@@ -21,6 +21,7 @@ const financeiroRoutes = require('./routes/financeiro');
 const funcionariosRoutes = require('./routes/funcionarios');
 const dashboardRoutes = require('./routes/dashboard');
 const mercadoPagoRoutes = require('./routes/mercadoPago');
+const pagamentosRoutes = require('./routes/pagamentos');
 
 const app = express();
 app.theme= "express"; //apenas referencias visuais
@@ -97,6 +98,7 @@ app.use('/api/financeiro', financeiroRoutes);
 app.use('/api/funcionarios', funcionariosRoutes);
 app.use('/api/dashboard', dashboardRoutes);
 app.use('/api/mercado-pago', mercadoPagoRoutes);
+app.use('/api/pagamentos', pagamentosRoutes);
 
 app.use(errorHandler);
 

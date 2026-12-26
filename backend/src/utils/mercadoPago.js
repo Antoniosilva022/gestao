@@ -9,9 +9,13 @@ function accessToken() {
 }
 
 function checkoutConfiguration() {
-  const token = accessToken();
+  accessToken();
   if (!process.env.MERCADO_PAGO_WEBHOOK_SECRET) {
     throw new Error('MERCADO_PAGO_WEBHOOK_SECRET não configurado');
+  }
+  const sandboxSetting = process.env.MERCADO_PAGO_SANDBOX?.trim().toLowerCase();
+  if (sandboxSetting !== 'true' && sandboxSetting !== 'false') {
+    throw new Error('Defina MERCADO_PAGO_SANDBOX como true para teste ou false para produção');
   }
 
   let frontend;
@@ -32,7 +36,7 @@ function checkoutConfiguration() {
   return {
     frontendUrl: frontend.toString().replace(/\/$/, ''),
     notificationUrl: notification.toString(),
-    sandbox: token.startsWith('TEST-'),
+    sandbox: sandboxSetting === 'true',
   };
 }
 

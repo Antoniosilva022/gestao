@@ -72,10 +72,10 @@ Depois que o Static Site for criado, copie a URL pública dele e defina essa URL
 
 ### Pagamentos online pelo Mercado Pago
 
-O checkout hospedado do Mercado Pago pode ser iniciado na tela **Nova Venda** selecionando **Mercado Pago**. A tela do provedor oferece os meios habilitados para a conta, incluindo Pix, cartão e boleto quando disponíveis. Tokens `TEST-` direcionam para o checkout de sandbox; credenciais de produção usam o checkout real. A confirmação da venda e do financeiro depende do webhook, não do retorno do navegador.
+O checkout hospedado do Mercado Pago pode ser iniciado na tela **Nova Venda** selecionando **Mercado Pago**. A tela do provedor oferece os meios habilitados para a conta, incluindo Pix, cartão e boleto quando disponíveis. Configure `MERCADO_PAGO_SANDBOX=true` para usar o checkout de teste ou `false` para produção; o prefixo do Access Token não determina o ambiente. A confirmação da venda e do financeiro depende do webhook, não do retorno do navegador.
 
 1. Crie uma aplicação em [Suas integrações do Mercado Pago](https://www.mercadopago.com.br/developers/panel/app) e copie o Access Token de teste para validar a integração. Para produção, use as credenciais de produção.
-2. Configure no ambiente do backend: `MERCADO_PAGO_ACCESS_TOKEN`, `MERCADO_PAGO_WEBHOOK_SECRET`, `MERCADO_PAGO_NOTIFICATION_URL` (URL pública HTTPS terminada em `/api/mercado-pago/webhook`) e `FRONTEND_URL` (URL pública do frontend, sem barra final).
+2. Configure no ambiente do backend: `MERCADO_PAGO_ACCESS_TOKEN`, `MERCADO_PAGO_WEBHOOK_SECRET`, `MERCADO_PAGO_NOTIFICATION_URL` (URL pública HTTPS terminada em `/api/mercado-pago/webhook`), `FRONTEND_URL` (URL do frontend, sem barra final) e `MERCADO_PAGO_SANDBOX=true` para teste ou `false` para produção. Credenciais de teste também podem começar com `APP_USR`; confirme o ambiente selecionado no painel antes de configurar.
 3. Na aplicação do Mercado Pago, configure Webhooks para o evento **Payments** e use a mesma URL definida em `MERCADO_PAGO_NOTIFICATION_URL`. Copie a assinatura secreta gerada para `MERCADO_PAGO_WEBHOOK_SECRET`. Não coloque Access Token ou assinatura no frontend, no Git ou em mensagens.
 4. Execute `npm run migrate` no backend apontando para o banco correto para criar a tabela de tentativas online. Faça backup e confirme o destino antes de executar a migração em banco compartilhado ou produção.
 

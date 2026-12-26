@@ -10,6 +10,7 @@ process.env.DB_USER = 'test';
 process.env.DB_PASSWORD = 'test';
 process.env.MERCADO_PAGO_ACCESS_TOKEN = 'TEST-test_access_token';
 process.env.MERCADO_PAGO_WEBHOOK_SECRET = 'test_webhook_secret';
+process.env.MERCADO_PAGO_SANDBOX = 'true';
 process.env.FRONTEND_URL = 'https://store.example';
 process.env.MERCADO_PAGO_NOTIFICATION_URL = 'https://api.example/api/mercado-pago/webhook';
 
@@ -17,7 +18,7 @@ const request = require('supertest');
 const jwt = require('jsonwebtoken');
 const { pool } = require('../src/config/database');
 const app = require('../src/app');
-const { verifyWebhookSignature } = require('../src/utils/mercadoPago');
+const { checkoutConfiguration, verifyWebhookSignature } = require('../src/utils/mercadoPago');
 
 function authHeader(perfil = 'admin') {
   const token = jwt.sign({ id: 1, empresa_id: 1, perfil }, process.env.JWT_SECRET);
@@ -46,6 +47,24 @@ test('verifies Mercado Pago webhook signatures and rejects altered IDs', () => {
     dataId: '9002',
     secret: process.env.MERCADO_PAGO_WEBHOOK_SECRET,
   }), false);
+});
+
+test('uses explicit sandbox mode for APP_USR credentials and requires it to be configured', () => {
+  const originalToken = process.env.MERCADO_PAGO_ACCESS_TOKEN;
+  const originalSandbox = process.env.MERCADO_PAGO_SANDBOX;
+  process.env.MERCADO_PAGO_ACCESS_TOKEN = 'APP_USR-test_access_token';
+
+  try {
+    process.env.MERCADO_PAGO_SANDBOX = 'true';
+    assert.equal(checkoutConfiguration().sandbox, true);
+    process.env.MERCADO_PAGO_SANDBOX = 'false';
+    assert.equal(checkoutConfiguration().sandbox, false);
+    delete process.env.MERCADO_PAGO_SANDBOX;
+    assert.throws(() => checkoutConfiguration(), /MERCADO_PAGO_SANDBOX/);
+  } finally {
+    process.env.MERCADO_PAGO_ACCESS_TOKEN = originalToken;
+    process.env.MERCADO_PAGO_SANDBOX = originalSandbox;
+  }
 });
 
 test('creates a hosted checkout using the saved sale total and returns the Mercado Pago URL', async () => {
@@ -99,6 +118,55 @@ test('creates a hosted checkout using the saved sale total and returns the Merca
     assert.equal(preferenceBody.items[0].currency_id, 'BRL');
     assert.match(preferenceBody.external_reference, /^MP-1-22-/);
     assert.equal(preferenceBody.notification_url, process.env.MERCADO_PAGO_NOTIFICATION_URL);
+  } finally {
+    pool.connect = originalConnect;
+    pool.query = originalQuery;
+    global.fetch = originalFetch;
+  }
+});
+
+test('creates payment through the compatibility endpoint using the saved sale total', async () => {
+  const originalConnect = pool.connect;
+  const originalQuery = pool.query;
+  const originalFetch = global.fetch;
+  let preferenceBody;
+  pool.connect = async () => ({
+    query: async (sql) => {
+      if (sql.includes('FROM vendas WHERE id=$1 AND empresa_id=$2 FOR UPDATE')) {
+        return { rows: [{ id: 22, numero: 'VND-2026-000022', empresa_id: 1, total: '45.50', status: 'aberta', forma_pagamento: 'Mercado Pago' }] };
+      }
+      if (sql.includes('FROM contas') && sql.includes('FOR UPDATE')) {
+        return { rows: [{ id: 32, valor: '45.50', valor_pago: 0, status: 'pendente' }] };
+      }
+      if (sql.includes("status='pending'")) return { rows: [] };
+      if (sql.includes("status IN ('approved', 'approved_review')")) return { rows: [] };
+      if (sql.includes('INSERT INTO pagamentos_online')) return { rows: [{ id: 51 }] };
+      return { rows: [] };
+    },
+    release() {},
+  });
+  pool.query = async () => ({ rows: [] });
+  global.fetch = async (_url, options) => {
+    preferenceBody = JSON.parse(options.body);
+    return {
+      ok: true,
+      status: 201,
+      json: async () => ({
+        id: 'preference-51',
+        init_point: 'https://www.mercadopago.com.br/checkout/51',
+        sandbox_init_point: 'https://sandbox.mercadopago.com.br/checkout/51',
+      }),
+    };
+  };
+
+  try {
+    const response = await request(app)
+      .post('/api/pagamentos/criar')
+      .set(authHeader())
+      .send({ venda_id: 22, preco: 0.01 });
+    assert.equal(response.status, 200);
+    assert.equal(response.body.checkout_url, 'https://sandbox.mercadopago.com.br/checkout/51');
+    assert.equal(preferenceBody.items[0].unit_price, 45.5);
   } finally {
     pool.connect = originalConnect;
     pool.query = originalQuery;
@@ -160,7 +228,7 @@ test('approved webhook payment is recorded once and closes the sale', async () =
       .send({ type: 'payment', data: { id: '9001' } });
     assert.equal(response.status, 200);
     const duplicateResponse = await request(app)
-      .post('/api/mercado-pago/webhook?type=payment&data.id=9001')
+      .post('/api/pagamentos/webhook?type=payment&data.id=9001')
       .set('x-request-id', requestId)
       .set('x-signature', signature)
       .send({ type: 'payment', data: { id: '9001' } });
