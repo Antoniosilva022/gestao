@@ -74,6 +74,46 @@ Depois que o Static Site for criado, copie a URL pública dele e defina essa URL
 
 O checkout hospedado do Mercado Pago pode ser iniciado na tela **Nova Venda** selecionando **Mercado Pago**. A tela do provedor oferece os meios habilitados para a conta, incluindo Pix, cartão e boleto quando disponíveis. Configure `MERCADO_PAGO_SANDBOX=true` para usar o checkout de teste ou `false` para produção; o prefixo do Access Token não determina o ambiente. A confirmação da venda e do financeiro depende do webhook, não do retorno do navegador.
 
+#### Testar localmente com Cloudflare Quick Tunnel (Windows)
+
+Use quatro terminais PowerShell separados. Inicie primeiro o backend e o frontend:
+
+```powershell
+# Terminal 1: backend
+Set-Location .\backend
+npm run dev
+```
+
+```powershell
+# Terminal 2: frontend
+Set-Location .\frontend
+npm run dev
+```
+
+Em mais dois terminais, crie um túnel para cada serviço:
+
+```powershell
+# Terminal 3: webhook/backend
+cloudflared tunnel --url http://localhost:3001
+```
+
+```powershell
+# Terminal 4: retorno/frontend
+cloudflared tunnel --url http://localhost:5173
+```
+
+Copie a URL HTTPS exibida em cada terminal. No `backend/.env`, configure:
+
+```env
+MERCADO_PAGO_SANDBOX=true
+MERCADO_PAGO_NOTIFICATION_URL=https://<URL-do-tunel-3001>/api/mercado-pago/webhook
+FRONTEND_URL=https://<URL-do-tunel-5173>
+```
+
+No painel do Mercado Pago, em **Teste > Configuração de webhooks**, use a URL do backend terminada em `/api/mercado-pago/webhook` e habilite o evento **Payments**. Copie a assinatura secreta para `MERCADO_PAGO_WEBHOOK_SECRET` no backend. Não use a URL do frontend como webhook.
+
+Os Quick Tunnels são temporários e destinados a testes. Mantenha os quatro terminais abertos; se um túnel for reiniciado, atualize a variável correspondente e, se mudou o túnel do backend, atualize também a URL no painel do Mercado Pago. Reinicie o backend depois de alterar o `.env`. Não use credenciais de produção com esses túneis.
+
 1. Crie uma aplicação em [Suas integrações do Mercado Pago](https://www.mercadopago.com.br/developers/panel/app) e copie o Access Token de teste para validar a integração. Para produção, use as credenciais de produção.
 2. Configure no ambiente do backend: `MERCADO_PAGO_ACCESS_TOKEN`, `MERCADO_PAGO_WEBHOOK_SECRET`, `MERCADO_PAGO_NOTIFICATION_URL` (URL pública HTTPS terminada em `/api/mercado-pago/webhook`), `FRONTEND_URL` (URL do frontend, sem barra final) e `MERCADO_PAGO_SANDBOX=true` para teste ou `false` para produção. Credenciais de teste também podem começar com `APP_USR`; confirme o ambiente selecionado no painel antes de configurar.
 3. Na aplicação do Mercado Pago, configure Webhooks para o evento **Payments** e use a mesma URL definida em `MERCADO_PAGO_NOTIFICATION_URL`. Copie a assinatura secreta gerada para `MERCADO_PAGO_WEBHOOK_SECRET`. Não coloque Access Token ou assinatura no frontend, no Git ou em mensagens.
